@@ -11,6 +11,8 @@ pub struct Mark {
     pub credits: f64 = 0.0
     pub usd: f64 = 0.0
     pub unpriced: u64 = 0
+    /// Newest local usage in these totals. Zero in pins saved by earlier versions.
+    pub usage_ms: i64 = 0
 }
 
 @derive(Eq, Default, std.Json)
@@ -35,6 +37,9 @@ pub struct Readings {
     pub five_ms: i64 = 0
     pub week_ms: i64 = 0
     pub latest_usage_ms: i64 = 0
+    // Reconstructed pre-pin totals using the latest effective speed tags.
+    pub five_base: Option<Mark> = .None
+    pub week_base: Option<Mark> = .None
     pub group: Option<u64> = .None
 }
 
@@ -50,6 +55,15 @@ pub enum Status {
     NoSpend
     Recount
     Unpriced
+}
+
+/// Local usage may be this much newer than the quota reading it is paired with.
+const USAGE_GRACE_MS: i64 = 5_000
+
+/// The totals can include usage logged just after the quota reading. Rebuild
+/// them up to that point, not only up to the reading.
+pub fn Mark.cutoff(m: Mark) -> i64 {
+    if m.usage_ms > m.observed_ms && m.usage_ms - m.observed_ms <= USAGE_GRACE_MS { m.usage_ms } else { m.observed_ms }
 }
 
 @derive(Copy, Eq, Default)
@@ -130,7 +144,7 @@ pub fn sample_status(p: Pair, r: Readings, w: app.state.CodexWindowView, now_ms:
     if consistency != .Ready { return consistency }
     // A log refresh may have consumed more tokens than the most recent quota
     // observation covers. Do not pair those tokens with an older percentage.
-    if r.latest_usage_ms > stamp + 5_000 { return .CatchingUp }
+    if r.latest_usage_ms > stamp + USAGE_GRACE_MS { return .CatchingUp }
     let m = mark(w, stamp)
     if !valid_mark(m) { return .Missing }
     if p.started() { return interval_status(p.start, m) }

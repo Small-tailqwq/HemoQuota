@@ -94,3 +94,113 @@ test "Codex: a notification and its late detailed Fast alias are one charge" {
     assert near(win.used_c, 37.2) && near(win.est_full_c ?? 0.0, 372.0)
     assert near(win.remaining_c ?? 0.0, 334.8) && near(win.cost_usd, 0.744)
 }
+
+test "Codex: delayed Fast prices cancel before a live pin and count during it" {
+    let s = hemoquota.ui.UiState.from_snapshot(app.state.demo_snapshot(.En), false)
+    s.snap.is_demo = false
+    s.snap.codex_7d.used_pct = 20.0
+    s.snap.codex_7d.used_c = 600.0
+    s.snap.codex_7d.cost_usd = 24.0
+    s.pin_action(.Start)
+    s.pins_dirty = false
+    let at = s.snap.now_ms
+    let cp = ingest.checkpoint.FileCheckpoint {}
+    core.cycles.add_history_usage(mut cp.history, at - 30_000, "gpt-6.3-astra", .Fast, 0, 0, 600_000, 24.0, false)
+    core.cycles.add_history_usage(mut cp.history, at + 25_000, "gpt-6.3-astra", .Standard, 0, 0, 500_000, 20.0, false)
+    let prefix = pin_prefix([cp.clone()], .None, s.snap.codex_7d, at, false)
+    assert prefix is .Some(base) && base.credits == 1200.0 && base.usd == 24.0
+    s.api.readings.week_base = prefix
+    s.snap.now_ms += 30_000
+    s.api.readings.week_ms = s.snap.now_ms
+    s.snap.codex_7d.used_pct = 25.0
+    s.snap.codex_7d.used_c = 1700.0
+    s.snap.codex_7d.cost_usd = 44.0
+    s.reconcile_pins()
+    let first = hemoquota.ui.pinned_estimate(s, s.snap.codex_7d, true)
+    assert first is .Some(v) && v.spent == 500.0 && v.full == 10_000.0
+    assert !s.pins_dirty
+    // A correction to a turn after the start belongs in the measured interval,
+    // even if the quota timestamp did not change.
+    s.snap.codex_7d.used_c = 2200.0
+    s.reconcile_pins()
+    let corrected = hemoquota.ui.pinned_estimate(s, s.snap.codex_7d, true)
+    assert corrected is .Some(c) && c.spent == 1000.0 && c.full == 20_000.0
+    s.pin_action(.Finish)
+    s.api.readings.week_base = .Some(core.pins.Mark { observed_ms: at, reset_ms: s.snap.codex_7d.resets_at_ms, credits: 600.0, usd: 24.0 })
+    s.reconcile_pins()
+    assert hemoquota.ui.pinned_estimate(s, s.snap.codex_7d, true) == corrected
+}
+
+test "Codex: a changed pre-pin token cost cannot rebase a live pin" {
+    let s = hemoquota.ui.UiState.from_snapshot(app.state.demo_snapshot(.Zh), false)
+    s.pin_action(.Start)
+    let start = s.pins.week.start
+    let changed = start
+    changed.usd += 1.0
+    changed.credits += 200.0
+    s.api.readings.week_base = .Some(changed)
+    s.reconcile_pins()
+    assert s.pins.week.start == start
+}
+
+test "Codex: usage logged just after the quota reading stays before a live pin" {
+    for weekly in [false, true] {
+        let s = hemoquota.ui.UiState.from_snapshot(app.state.demo_snapshot(.En), false)
+        s.snap.is_demo = false
+        let t = s.snap.now_ms
+        let w = if weekly { s.snap.codex_7d.clone() } else { s.snap.codex_5h.clone() }
+        w.active = true
+        w.start_ms = t - 3_600_000
+        w.resets_at_ms = t + 3_600_000
+        w.used_pct = 20.0
+        w.used_c = 601.0
+        w.cost_usd = 24.04
+        if weekly { s.snap.codex_7d = w.clone(); s.api.readings.week_ms = t } else { s.snap.codex_5h = w.clone(); s.api.readings.five_ms = t }
+        s.api.readings.latest_usage_ms = t + 2000
+        s.snap.now_ms = t + 3000
+        s.pin_action(if weekly { .Week } else { .Five })
+        s.pin_action(.Start)
+        let start = if weekly { s.pins.week.start } else { s.pins.five.start }
+        assert start.observed_ms == t && start.cutoff() == t + 2000 && near(start.credits, 601.0)
+
+        // The first turn turns out to be Fast. The later 500 C belong to the interval.
+        let cp = ingest.checkpoint.FileCheckpoint {}
+        core.cycles.add_history_usage(mut cp.history, t - 30_000, "gpt-6.3-astra", .Fast, 0, 0, 600_000, 24.0, false)
+        core.cycles.add_history_usage(mut cp.history, t + 2000, "gpt-6.3-astra", .Standard, 0, 0, 1000, 0.04, false)
+        core.cycles.add_history_usage(mut cp.history, t + 25_000, "gpt-6.3-astra", .Standard, 0, 0, 500_000, 20.0, false)
+        let base = pin_prefix([cp.clone()], .None, w, start.cutoff(), false)
+        assert base is .Some(b) && near(b.credits, 1201.0) && near(b.usd, 24.04)
+        s.snap.now_ms = t + 30_000
+        s.api.readings.latest_usage_ms = t + 25_000
+        w.used_pct = 25.0
+        w.used_c = 1701.0
+        w.cost_usd = 44.04
+        if weekly {
+            s.snap.codex_7d = w.clone()
+            s.api.readings.week_ms = t + 30_000
+            s.api.readings.week_base = base
+        } else {
+            s.snap.codex_5h = w.clone()
+            s.api.readings.five_ms = t + 30_000
+            s.api.readings.five_base = base
+        }
+        s.reconcile_pins()
+        let got = hemoquota.ui.pinned_estimate(s, w, weekly)
+        assert got is .Some(v) && near(v.spent, 500.0) && near(v.full, 10_000.0)
+    }
+}
+
+test "Codex: pins saved without a usage cutoff still load and use the quota reading" {
+    provide { std.sys.MemFs } {
+        let text = "{\"version\":1,\"five\":{\"scope\":\"\",\"start\":{\"observed_ms\":0,\"reset_ms\":0,\"used_pct\":0,\"credits\":0,\"usd\":0,\"unpriced\":0},\"end\":{\"observed_ms\":0,\"reset_ms\":0,\"used_pct\":0,\"credits\":0,\"usd\":0,\"unpriced\":0},\"enabled\":false},\"week\":{\"scope\":\"a\",\"start\":{\"observed_ms\":1000000,\"reset_ms\":18000000,\"used_pct\":20,\"credits\":600,\"usd\":24,\"unpriced\":0},\"end\":{\"observed_ms\":0,\"reset_ms\":0,\"used_pct\":0,\"credits\":0,\"usd\":0,\"unpriced\":0},\"enabled\":false}}"
+        std.sys.Fs.write("/pins.json", std.bytes.of_str(text))?
+        let book = store.pins.load("/pins.json")
+        assert book.week.tracking() && book.week.start.credits == 600.0 && book.week.start.cutoff() == 1_000_000
+        book.week.start.usage_ms = 1_002_000
+        assert store.pins.save("/pins.json", book)
+        assert store.pins.load("/pins.json").week.start.cutoff() == 1_002_000
+        // An implausible cutoff cannot pull later spending into the baseline.
+        book.week.start.usage_ms = 1_006_000
+        assert book.week.start.cutoff() == 1_000_000
+    }
+}
