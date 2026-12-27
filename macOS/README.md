@@ -30,6 +30,7 @@ The start and any locked endpoint persist locally in `codex-pins.json` beside th
 
 ## Data and privacy
 
+- **Weekly calibration** keeps one account’s current API meter readings, observation times, account hash, plan and reset time in `codex-week.json` beside the ledger. This lets HemoQuota replay the same observations after restart. Reset Cache removes the file.
 - **Codex** uses `~/.codex` or `CODEX_HOME` for JSONL and Zstandard sessions, configuration, auth, SQLite speed tags and optional Skydive activity. It can query ChatGPT for usage and reset credits.
 - **Claude Code** uses `~/.claude/projects` or the projects directory under `CLAUDE_CONFIG_DIR`. A valid `~/Library/Application Support/WhereMyTokens/live-session.json` takes priority over OAuth. The bridge must be fresh within five minutes.
 - **Antigravity** uses `~/.gemini/antigravity` or the corresponding directory under `GEMINI_CLI_HOME`. It reads daemon descriptors and agy-powertools caches. Its RPC only connects to 127.0.0.1. Support depends on the local daemon or cache format.

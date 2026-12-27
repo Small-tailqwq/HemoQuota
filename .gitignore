@@ -9,4 +9,5 @@ target/
 .env*
 config.json
 ledger.bin
+codex-week.json
 .credentials.json

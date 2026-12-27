@@ -48,6 +48,8 @@ pub fn codex_amounts(s: UiState, win: app.state.CodexWindowView, weekly: bool) -
     if !s.usd {
         a.full = win.est_full_c
         a.left = win.remaining_c
+    } else if weekly && s.api.weekly_usd.is_some() {
+        a.full = s.api.weekly_usd
     } else if win.active && win.net_pct >= 5.0 && win.net_pct <= 100.0 && a.used > 0.0 {
         a.full = .Some(a.used * 100.0 / win.net_pct)
     }

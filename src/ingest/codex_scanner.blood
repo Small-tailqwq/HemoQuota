@@ -553,7 +553,7 @@ pub fn scan_codex_file(
     let is_archive: bool = ingest.zstd_stream.is_codex_archive(file_path)
 
     let repair = match prev_cp {
-        .Some(old) => old.needs_speed_index(journal_idx),
+        .Some(old) => old.needs_reindex(journal_idx, now_ms),
         .None => false,
     }
     if is_archive {

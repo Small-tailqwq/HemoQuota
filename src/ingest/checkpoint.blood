@@ -51,10 +51,15 @@ pub struct FileCheckpoint {
     pub legacy_untracked: bool = false
 }
 
-/// V4 did not retain the association between a bucket and a turn. Rebuild
-/// only files where the journal can actually change the cost of that prefix.
-pub fn FileCheckpoint.needs_speed_index(cp: FileCheckpoint, idx: ingest.speed_journal.SpeedJournalIndex) -> bool {
-    cp.legacy_untracked && idx.needs_history(cp.accounting.session_id)
+/// Earlier ledgers collapsed all weekly levels into one record. Replay only
+/// affected files in the open window, keeping closed weeks and precise meters.
+pub fn FileCheckpoint.needs_reindex(cp: FileCheckpoint, idx: ingest.speed_journal.SpeedJournalIndex, now_ms: i64) -> bool {
+    if cp.legacy_untracked && idx.needs_history(cp.accounting.session_id) { return true }
+    for s in cp.history.limits {
+        if s.reset_ms > now_ms && s.first_pct == std.f64.round(s.first_pct) &&
+            (s.first_pct != s.pct || s.peak_pct != s.pct) { return true }
+    }
+    false
 }
 
 /// Reprice previously accepted tokens without replaying the accounting state
