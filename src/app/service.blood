@@ -309,6 +309,8 @@ priv fn build_burn_curve(
     let step_ms: i64 = span_ms / 16
     let input_24h = 0u64
     let cached_24h = 0u64
+    let saved = 0.0
+    let has_usage = false
 
     for cp in checkpoints {
         if cp.history.external || !checkpoint_matches_account(cp, active_account) { continue }
@@ -316,10 +318,12 @@ priv fn build_burn_curve(
             if b.timestamp_ms > api.readings.latest_usage_ms && b.timestamp_ms <= now_ms {
                 api.readings.latest_usage_ms = b.timestamp_ms
             }
-            if b.cached > 0 && b.timestamp_ms >= cycle_start && b.timestamp_ms < cycle_end {
-                let uncached = core.credits.estimate_api_cost_usd(b.model, b.timestamp_ms, b.input + b.cached, 0, b.output, 0)
-                let actual = core.credits.estimate_api_cost_usd(b.model, b.timestamp_ms, b.input, b.cached, b.output, 0)
-                api.saved += std.num.max<f64>(0.0, uncached - actual)
+            if b.timestamp_ms >= cycle_start && b.timestamp_ms < cycle_end {
+                has_usage = true
+                if b.cached > 0 {
+                    if core.credits.api_cache_savings(b) is .Some(discount) { saved += discount }
+                    else { api.saved_partial = true }
+                }
             }
             if b.timestamp_ms < start_ms || b.timestamp_ms >= now_ms { continue }
             input_24h += b.input
@@ -355,6 +359,7 @@ priv fn build_burn_curve(
     }
 
     api.cache_hit_24h = core.credits.cache_hit_pct(input_24h, cached_24h)
+    api.saved = if has_usage && (!api.saved_partial || saved > 0.0) { .Some(saved) } else { .None }
     let peak = 0.0
     for v in api.burn { if v > peak { peak = v } }
     if peak > 0.0 { for i in 0..16 { api.burn[i] = api.burn[i] / peak } }

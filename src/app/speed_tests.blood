@@ -45,6 +45,42 @@ test "Codex offline: one local meter owns both windows, pricing and pulse" {
     }
 }
 
+test "Codex USD: same-second short requests must not trigger long context pricing" {
+    let cp = ingest.checkpoint.FileCheckpoint {}
+    for at in [1100i64, 1400] {
+        core.cycles.add_history_usage(mut cp.history, at, "gpt-6.3-astra", .Standard, 0, 150_000, 0, 0.06, true)
+    }
+    assert cp.history.usage.len() == 2
+    let api = app.state.ApiView {}
+    let _ = build_burn_curve(mut api, 0, 5000, false, [cp], .None, 4000)
+    assert near(api.saved ?? -1.0, 2.28) && !api.saved_partial
+
+    // Old ledgers stored the sum of actual request costs, even when merged.
+    let old = core.cycles.HistoryBucket { model: "gpt-6.3-astra", cached: 300_000, cost_usd: 0.12 }
+    assert near(core.credits.api_cache_savings(old) ?? -1.0, 2.28)
+    old.cost_usd = 0.24
+    assert near(core.credits.api_cache_savings(old) ?? -1.0, 4.56)
+    old.cost_usd = 0.232
+    assert core.credits.api_cache_savings(old).is_none()
+}
+
+test "Codex USD: separate missing rates, known zero and partial savings" {
+    let cp = ingest.checkpoint.FileCheckpoint {}
+    core.cycles.add_history_usage(mut cp.history, 1000, "unknown-model", .Standard, 0, 100_000, 0, 0.03, true)
+    core.cycles.add_history_usage(mut cp.history, 2000, "gpt-6.3-astra", .Standard, 0, 100_000, 0, 0.04, true)
+    core.cycles.add_history_usage(mut cp.history, 3000, "gpt-6.3-astra", .Standard, 100_000, 0, 0, 0.8, true)
+    let api = app.state.ApiView {}
+    assert api.saved.is_none()
+    let _ = build_burn_curve(mut api, 0, 2000, false, [cp.clone()], .None, 4000)
+    assert api.saved.is_none() && api.saved_partial
+    let partial = app.state.ApiView {}
+    let _ = build_burn_curve(mut partial, 0, 4000, false, [cp.clone()], .None, 4000)
+    assert near(partial.saved ?? -1.0, 0.76) && partial.saved_partial
+    let zero = app.state.ApiView {}
+    let _ = build_burn_curve(mut zero, 3000, 4000, false, [cp], .None, 4000)
+    assert zero.saved == .Some(0.0) && !zero.saved_partial
+}
+
 test "Codex: late priority survives a restart and only reprices its own turn in a shared second" {
     provide { std.sys.MemFs } {
         let p = "/turns.jsonl"

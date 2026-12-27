@@ -167,7 +167,10 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
     }
     let used_str = if s.usd { fmt_usd(amounts.used) } else { fmt_cpoints_compact(amounts.used) }
     let cache = win.cache_stats()
-    let cache_line = if s.usd { fmt_usd(s.api.saved) } else { cache_savings_text(cache, lang, false) }
+    let cache_line = if s.usd {
+        if s.api.saved is .Some(saved) { fmt_usd(saved) } else { "--" }
+    } else { cache_savings_text(cache, lang, false) }
+    let partial = if s.usd { s.api.saved_partial } else { cache.partial }
     let elapsed_days = (win.elapsed_pct * 7.0) / 100.0
     let daily_pace_str = if elapsed_days >= 0.08 && amounts.used > 0.0 {
         let per_day = amounts.used / elapsed_days
@@ -220,7 +223,7 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
                     v.text("v", cache_hit_text(cache.hit_pct), mono_sm_st)
                 }
                 v.row("r_cache", ui.Box { align: .Center }) { mut v =>
-                    v.text("k", if !s.usd && cache.partial { t(lang, "缓存节省小计", "Savings subtotal") } else { t(lang, "缓存节省", "Cache savings") }, quiet_st)
+                    v.text("k", if partial { t(lang, "缓存节省小计", "Savings subtotal") } else { t(lang, "缓存节省", "Cache savings") }, quiet_st)
                     v.space()
                     v.text("v", cache_line, mono_sm_st)
                 }
