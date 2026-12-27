@@ -101,6 +101,7 @@ pub fn AppService.update_config(
 /// Reset binary ledger cache on disk and in memory.
 pub fn AppService.reset_cache(mut svc: AppService) needs { std.sys.Fs } {
     let _removed: bool = store.snapshot.reset_ledger(svc.ledger_path)
+    store.weekly.clear(svc.ledger_path)
     svc.ledger = store.snapshot.PersistedLedger {}
     svc.last_save = .Failed
     svc.pin_account = .None
@@ -583,9 +584,12 @@ pub fn AppService.refresh(
         .Some(c) => .Some(hemoquota.net.fingerprint_hex(c.auth_identity_hash, c.access_token)),
         .None => .None,
     }
+    // Authentication can rotate without changing the account. Only a stable
+    // account ID can be matched to the local, account-scoped token buckets.
+    let owner: Option<str> = if codex_creds is .Some(c) && c.account_id.is_some() { active_acct_hash.clone() } else { .None }
+    select_week_account(mut svc, owner, now_ms)
     if marker != svc.codex_marker {
         svc.codex_marker = marker.clone()
-        svc.api_week = core.cycles.CodexHistory {}
         svc.codex_schedule = hemoquota.net.CodexPollSchedule {}
         svc.last_codex_res = .None
         svc.last_reset_res = .None
@@ -599,8 +603,8 @@ pub fn AppService.refresh(
         if allowed {
             let usage_res: hemoquota.net.CodexUsageResult = hemoquota.net.fetch_codex_usage(creds, p_mode, now_ms)
             svc.codex_schedule.record_result(now_ms, usage_res.status, usage_res.retry_after_ms, marker)
-            if usage_res.usage is .Some(u) {
-                observe_api_week(mut svc.api_week, u, now_ms)
+            if usage_res.usage is .Some(u) && svc.api_week.account_hash.is_some() {
+                record_api_week(mut svc, u, now_ms)
             }
             svc.last_codex_res = .Some(usage_res)
             let reset_res: hemoquota.net.CodexResetCreditsResult = hemoquota.net.fetch_codex_reset_credits(creds, p_mode)

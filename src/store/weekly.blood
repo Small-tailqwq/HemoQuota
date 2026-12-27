@@ -1,0 +1,68 @@
+/// Only the API meter needs a cache. Local readings and prices are replayed
+/// from the ledger, so a late speed correction can still change the estimate.
+namespace store.weekly
+
+@derive(Copy, std.Json)
+priv struct Reading {
+    at: i64
+    pct: f64
+}
+
+@derive(std.Json)
+priv struct Week {
+    version: u64
+    account_hash: str
+    plan: str
+    reset_ms: i64
+    readings: Vec<Reading>
+}
+
+priv const MAX_BYTES: u64 = 16_384
+
+priv fn cache_path(ledger: str) -> str {
+    std.path.join(std.path.parent(ledger) ?? "", "codex-week.json")
+}
+
+pub fn clear(ledger: str) needs { std.sys.Fs } {
+    // The optional file is absent until the first authenticated weekly poll.
+    let _ = (try std.sys.Fs.remove(cache_path(ledger))).ok()
+}
+
+pub fn load(ledger: str, owner: str, now_ms: i64) -> core.cycles.CodexHistory needs { std.sys.Fs } {
+    let empty = core.cycles.CodexHistory { account_hash: .Some(owner.clone()) }
+    let path = cache_path(ledger)
+    let .Some(stat) = (try std.sys.Fs.stat(path)).ok() else { return empty }
+    if stat.len > MAX_BYTES { return empty }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() || text.len() > MAX_BYTES { return empty }
+    let .Some(data) = (try std.json.decode<Week>(text)).ok() else { return empty }
+    // At most two observations per integer level and two fractional readings.
+    if data.version != 1 || owner.is_empty() || data.account_hash != owner ||
+        data.plan.is_empty() || data.readings.len() > 204 || data.reset_ms <= now_ms ||
+        data.reset_ms - now_ms > core.cycles.WEEK_MS + 10_000 { return empty }
+    let history = empty.clone()
+    for r in data.readings {
+        if !(r.pct >= 0.0 && r.pct <= 100.0) || r.at > now_ms ||
+            r.at < data.reset_ms - core.cycles.WEEK_MS - 10_000 { return empty }
+        core.cycles.observe_week(mut history, "codex", 10_080, data.reset_ms / 1000, r.pct, data.plan, r.at)
+    }
+    history
+}
+
+pub fn save(ledger: str, history: core.cycles.CodexHistory) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(owner) = history.account_hash else { return }
+    if owner.is_empty() || history.limits.is_empty() { return }
+    let readings: Vec<Reading> = []
+    for s in history.limits {
+        readings.push(Reading { at: s.first_ms, pct: s.first_pct })
+        if s.last_ms > s.first_ms { readings.push(Reading { at: s.last_ms, pct: s.pct }) }
+    }
+    let text = std.json.encode<Week>(Week {
+        version: 1, account_hash: owner.clone(), plan: history.limits[0].plan.clone(),
+        reset_ms: history.limits[0].reset_ms, readings,
+    })
+    if text.len() > MAX_BYTES { return }
+    let path = cache_path(ledger)
+    if (try std.path.parent(path)).ok() is .Some(dir) && !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}

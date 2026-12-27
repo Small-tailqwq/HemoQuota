@@ -1,16 +1,43 @@
 namespace app.service
 
+priv fn select_week_account(mut svc: AppService, owner: Option<str>, now_ms: i64) needs { std.sys.Fs } {
+    if svc.api_week.account_hash == owner { return }
+    svc.api_week = match owner {
+        .Some(key) => store.weekly.load(svc.ledger_path, key, now_ms)
+        .None => core.cycles.CodexHistory {}
+    }
+}
+
+priv fn record_api_week(mut svc: AppService, usage: hemoquota.net.CodexUsagePayload, at: i64) needs { std.sys.Fs } {
+    if observe_api_week(mut svc.api_week, usage, at) {
+        // Keep the live readings if storage is unavailable. The next weekly
+        // response retries the entire bounded cache.
+        let _ = (try store.weekly.save(svc.ledger_path, svc.api_week)).ok()
+    }
+}
+
 /// Observe actual API responses only. Repainting a cached response is not a measurement.
-priv fn observe_api_week(mut history: core.cycles.CodexHistory, usage: hemoquota.net.CodexUsagePayload, at: i64) {
+priv fn observe_api_week(mut history: core.cycles.CodexHistory, usage: hemoquota.net.CodexUsagePayload, at: i64) -> bool {
+    let plan = core.account_estimate.normalize_plan(usage.plan)
+    if plan.is_empty() { return false }
+    let observed = false
     for w in usage.windows {
         if w.duration_ms != core.cycles.WEEK_MS { continue }
         let .Some(reset) = w.resets_at_ms else { continue }
-        if !history.limits.is_empty() && (history.limits[0].plan != usage.plan ||
-            core.types.abs_diff_i64(history.limits[0].reset_ms, reset) > 10_000) {
-            history.limits = []
+        if reset <= at || reset - at > core.cycles.WEEK_MS + 10_000 { continue }
+        let deadline = reset
+        if !history.limits.is_empty() {
+            if history.limits[0].plan != plan || core.types.abs_diff_i64(history.limits[0].reset_ms, reset) > 10_000 {
+                history.limits = []
+            } else {
+                // Small API clock corrections must not create duplicate levels.
+                deadline = history.limits[0].reset_ms
+            }
         }
-        core.cycles.observe_week(mut history, "codex", 10_080, reset / 1000, w.used_pct, usage.plan, at)
+        core.cycles.observe_week(mut history, "codex", 10_080, deadline / 1000, w.used_pct, plan, at)
+        observed = true
     }
+    observed
 }
 
 @derive(Copy, Default)
@@ -79,6 +106,15 @@ priv fn weekly_median(move values: Vec<f64>) -> f64 {
     core.account_estimate.percentile(values.view_of(), 0.5)
 }
 
+/// The first 1% reading bounds the unknown origin. It need not coincide
+/// with the actual crossing. Reject a skip only if the two ranges are disjoint.
+priv fn compatible_skip(next: WeekReading, offset: f64, capacity: f64) -> bool {
+    let tolerance = 0.5
+    let highest = next.credits * 100.0 / capacity
+    let lowest = (next.credits - offset) * 100.0 / capacity
+    highest >= next.pct - 1.0 - tolerance && lowest <= next.pct + tolerance
+}
+
 /// The 88 -> 87 crossing is twelve steps after 100 -> 99.
 /// Only the first advance to a new high can locate a boundary. Concurrent
 /// sessions may keep reporting the preceding level for several turns.
@@ -129,11 +165,7 @@ priv fn calibrate_week(
             last_spend = next.credits
             misses = 0
         } else if integer_step && advance > 1.0 && !recent.is_empty() {
-            // Skips can invalidate an old estimate but cannot locate a crossing.
-            // Allow half a point of reporting lag beyond the one-point meter interval.
-            let tolerance = 0.5
-            let implied = (next.credits - offset) * 100.0 / weekly_median(recent.clone())
-            if implied < next.pct - 1.0 - tolerance || implied > next.pct + tolerance {
+            if !compatible_skip(next, offset, weekly_median(recent.clone())) {
                 misses += 1
                 if misses == 2 {
                     recent = []
@@ -143,10 +175,10 @@ priv fn calibrate_week(
         }
         level = next
     }
-    // After eviction, keep the original ratio until a fresh single step resets misses.
-    if misses == 2 || level.credits <= 0.0 || level.pct > w.used_pct + 5.0 { return .None }
-    // Before the first crossing, freeze the initial aligned ratio. A median
-    // limits the influence of a delayed reading or a single large request.
+    if level.credits <= 0.0 || level.pct > w.used_pct + 5.0 { return .None }
+    // After eviction the ordinary ratio is correct at the crossing. Once
+    // spending moves on, keep that first ratio until the meter moves again.
+    if misses == 2 && w.used_c <= level.credits + 0.000001 && w.cost_usd <= level.usd + 0.000001 { return .None }
     let full = if recent.is_empty() { level.credits * 100.0 / level.pct } else { weekly_median(move recent) }
     if full < w.used_c { return .None }
     w.est_full_c = .Some(full)
