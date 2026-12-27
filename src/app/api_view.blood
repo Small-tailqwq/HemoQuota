@@ -22,6 +22,7 @@ pub struct ApiView {
     pub readings: core.pins.Readings = core.pins.Readings {}
     pub groups: Vec<ApiHistory> = []
     pub burn: Vec<f64> = []
+    pub cache_hit_24h: Option<f64> = .None
     pub saved: f64 = 0.0
 }
 

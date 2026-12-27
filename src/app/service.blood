@@ -289,6 +289,8 @@ priv fn build_burn_curve(
     let span_ms: i64 = core.types.DAY_MS
     let start_ms: i64 = now_ms - span_ms
     let step_ms: i64 = span_ms / 16
+    let input_24h = 0u64
+    let cached_24h = 0u64
 
     for cp in checkpoints {
         if cp.history.external || !checkpoint_matches_account(cp, active_account) { continue }
@@ -302,6 +304,8 @@ priv fn build_burn_curve(
                 api.saved += std.num.max<f64>(0.0, uncached - actual)
             }
             if b.timestamp_ms < start_ms || b.timestamp_ms >= now_ms { continue }
+            input_24h += b.input
+            cached_24h += b.cached
             // The badge summarizes confirmed speeds in the displayed 24h.
             // Unknown rows are still explicitly flagged on the model breakdown.
             if b.speed != .Unknown && b.tokens > 0 {
@@ -332,6 +336,7 @@ priv fn build_burn_curve(
         }
     }
 
+    api.cache_hit_24h = core.credits.cache_hit_pct(input_24h, cached_24h)
     let peak = 0.0
     for v in api.burn { if v > peak { peak = v } }
     if peak > 0.0 { for i in 0..16 { api.burn[i] = api.burn[i] / peak } }

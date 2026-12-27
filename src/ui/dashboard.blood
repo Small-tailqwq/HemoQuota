@@ -166,13 +166,8 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
         .None => t(lang, "样本不足", "No data")
     }
     let used_str = if s.usd { fmt_usd(amounts.used) } else { fmt_cpoints_compact(amounts.used) }
-    let cache_line = if s.usd { fmt_usd(s.api.saved) } else {
-        let saved = codex_short(win.cache_c, false, lang)
-        match win.cache_share_pct {
-            .Some(cs) => "$saved · ${fmt_pct_1dp(cs)}"
-            .None => saved
-        }
-    }
+    let cache = win.cache_stats()
+    let cache_line = if s.usd { fmt_usd(s.api.saved) } else { cache_savings_text(cache, lang, false) }
     let elapsed_days = (win.elapsed_pct * 7.0) / 100.0
     let daily_pace_str = if elapsed_days >= 0.08 && amounts.used > 0.0 {
         let per_day = amounts.used / elapsed_days
@@ -219,8 +214,13 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
                     v.space()
                     v.text("v", "$used_str / $full_c_str", mono_sm_st)
                 }
+                v.row("r_cache_hit", ui.Box { align: .Center }) { mut v =>
+                    v.text("k", t(lang, "缓存命中率", "Cache hit rate"), quiet_st)
+                    v.space()
+                    v.text("v", cache_hit_text(cache.hit_pct), mono_sm_st)
+                }
                 v.row("r_cache", ui.Box { align: .Center }) { mut v =>
-                    v.text("k", if s.usd { t(lang, "缓存节省", "Cache saved") } else { t(lang, "缓存节省 C 点", "Cache savings") }, quiet_st)
+                    v.text("k", if !s.usd && cache.partial { t(lang, "缓存节省小计", "Savings subtotal") } else { t(lang, "缓存节省", "Cache savings") }, quiet_st)
                     v.space()
                     v.text("v", cache_line, mono_sm_st)
                 }
@@ -281,6 +281,7 @@ priv fn draw_codex_ring_card(
             draw_ring_center_pct(mut v, "ring_st", 96.0, rem_pct, win.elapsed_pct, col, pulse_anim, lang)
         }
         let amounts = codex_amounts(s, win, weekly)
+        let cache = win.cache_stats()
         let rem_c_str = match amounts.left {
             .Some(rc) => if is_zh(lang) { codex_short(rc, s.usd, lang) } else { codex_amount(rc, s.usd) }
             .None => t(lang, "校准中", "Learning")
@@ -301,6 +302,18 @@ priv fn draw_codex_ring_card(
                 v.text("k", if amounts.pinned || amounts.tracking { t(lang, "本地 / 满额", "Local / Full") } else if amounts.reference.is_some() { t(lang, "已用 / 历史", "Used / Hist") } else { t(lang, "已用 / 估算", "Used / Est") }, quiet_st)
                 v.space()
                 v.text("v", "${codex_amount(amounts.used, s.usd)} / ${full_c_str}", mono_sm_st)
+            }
+            v.row("hit_row", ui.Box { align: .Center }) { mut v =>
+                v.text("k", t(lang, "缓存命中率", "Cache hit rate"), quiet_st)
+                v.space()
+                v.text("v", cache_hit_text(cache.hit_pct), mono_sm_st)
+            }
+            if !s.usd {
+                v.row("savings_row", ui.Box { align: .Center }) { mut v =>
+                    v.text("k", if cache.partial { t(lang, "节省小计", "Subtotal") } else { t(lang, "缓存节省", "Saved") }, quiet_st)
+                    v.space()
+                    v.text("v", cache_savings_text(cache, lang, true), mono_sm_st)
+                }
             }
             v.row("pace_row", ui.Box { align: .Center }) { mut v =>
                 v.text("k", t(lang, "进度 / 消耗", "Time / Burn"), quiet_st)
@@ -371,8 +384,8 @@ priv fn draw_codex_hero(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
             v.row("pulse_head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                 v.text("lbl", t(lang, "24h 消耗脉动", "24h Burn Pulse"), quiet_st)
                 draw_pill(mut v, "spd", label_speed(lang, s.snap.codex_speed_tier, core.types.is_business_plan(s.snap.codex_plan_key), s.usd), c_accent_soft())
-                if !s.usd && s.snap.codex_7d.cache_share_pct is .Some(cs) {
-                    draw_pill(mut v, "cache", t(lang, "缓存 ${fmt_pct_1dp(cs)}", "Cache ${fmt_pct_1dp(cs)}"), c_link())
+                if s.api.cache_hit_24h is .Some(hit) {
+                    draw_pill(mut v, "cache", t(lang, "缓存命中 ${fmt_pct_1dp(hit)}", "Cache hit ${fmt_pct_1dp(hit)}"), c_link())
                 }
                 v.space()
                 if s.snap.codex_reset_credits.has_data {
@@ -691,7 +704,7 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                     let model_amount = if s.usd { m.cost_usd } else { m.used_c }
                     let frac = ui.clamp01((model_amount / total_c).to_f32())
                     let bar_col = if i == 0u64 { c_crimson() } else if i == 1u64 { c_accent_soft() } else { c_link() }
-                    let cache_pct = if s.usd && m.input_tokens + m.cached_tokens > 0 { m.cached_tokens.to_f64() * 100.0 / (m.input_tokens + m.cached_tokens).to_f64() } else if m.used_c > 0.0 { (m.cache_c * 100.0) / m.used_c } else { 0.0 }
+                    let hit = cache_hit_text(core.credits.cache_hit_pct(m.input_tokens, m.cached_tokens))
 
                     v.col_ix(i, ui.Box { gap: 3.0 }) { mut v =>
                         v.row("top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
@@ -706,8 +719,8 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                             }
                             v.space()
                             v.text("tok", fmt_tokens_compact(m.total_tokens), faint_st)
-                            v.text("cache", t(lang, "缓存 ${fmt_pct_int(cache_pct)}", "cache ${fmt_pct_int(cache_pct)}"), quiet_st)
-                            v.text("cval", if s.usd { fmt_usd(model_amount) } else { codex_short(model_amount, false, lang) }, mono_sm_st)
+                            v.text("cache", if vw < 500.0 { t(lang, "命中 $hit", "Hit $hit") } else { t(lang, "缓存命中 $hit", "Cache hit $hit") }, quiet_st)
+                            v.text("cval", if s.usd { fmt_usd(model_amount) } else if m.unpriced { "--" } else { codex_short(model_amount, false, lang) }, mono_sm_st)
                         }
                         draw_ratio_bar(mut v, "bar", frac, 5.0, bar_col)
                     }

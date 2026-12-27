@@ -113,6 +113,7 @@ pub fn UiState.from_snapshot(move snap: app.state.AppSnapshot, pulse_anim: bool)
         }
         api.groups.push(move demo_group)
         api.saved = 904.20
+        api.cache_hit_24h = .Some(92.8)
         api.readings = core.pins.Readings { scope: "demo", five_ms: snap.now_ms, week_ms: snap.now_ms }
         let now = snap.now_ms
         let short = core.forecast.Period { captured_ms: now, reset_ms: snap.claude_5h.resets_at_ms, duration_ms: core.types.FIVE_HOURS_MS }

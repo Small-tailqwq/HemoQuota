@@ -50,12 +50,16 @@ test "Codex: late priority survives a restart and only reprices its own turn in 
         assert win.models[0].output_tokens == 10_000 && win.models[0].total_tokens == 110_000
         assert win.models[1].speed == .Standard && win.models[1].total_tokens == 110_000
         assert near(win.used_c, 55.8) && near(win.cache_c, 1.8)
+        assert near(win.cache_stats().hit_pct ?? -1.0, 60.0)
+        assert near(win.cache_stats().saved_c ?? -1.0, 34.2)
         assert near(win.est_full_c ?? 0.0, 372.0) && near(win.remaining_c ?? 0.0, 316.2)
         assert near(win.cost_usd, 1.488) && near(win.cost_usd, untagged.cost_usd)
 
         let business = speed_window(warm.checkpoint, 10.0, "business")
         assert business.models.len() == 2 && near(business.used_c, 37.2)
         assert business.models[0].multiplier == 1 && business.models[1].multiplier == 1
+        assert business.cache_stats().hit_pct == win.cache_stats().hit_pct
+        assert near(business.cache_stats().saved_c ?? -1.0, 22.8)
         let api = app.state.ApiView {}
         let (_, tier) = build_burn_curve(mut api, win.start_ms, win.resets_at_ms, false, [warm.checkpoint.clone()], .None, win.start_ms + 1000)
         assert tier == .Mixed
@@ -71,6 +75,51 @@ test "Codex: late priority survives a restart and only reprices its own turn in 
         assert archived.checkpoint.history.usage[0].speed == .Unknown
         assert near(speed_window(archived.checkpoint, 15.0, "pro100").used_c, 37.2)
     }
+}
+
+test "Codex cache: weight inputs across models and price each cache discount at its own tier" {
+    let cp = ingest.checkpoint.FileCheckpoint {}
+    core.cycles.add_history_usage(mut cp.history, 1000, "gpt-6.3-astra", .Fast, 350_000, 68_200_000, 350_000, 0.0, false)
+    core.cycles.add_history_usage(mut cp.history, 2000, "gpt-6.3-astra", .Standard, 730_000, 156_500_000, 270_000, 0.0, false)
+    let win = speed_window(cp, 25.0, "pro100")
+    assert near(win.used_c, 4185.0) && near(win.cache_c, 2929.0)
+    let cache = win.cache_stats()
+    assert !cache.partial && near(cache.hit_pct ?? 0.0, 224.7 * 100.0 / 225.78)
+    assert near(cache.saved_c ?? 0.0, 25916.0 + 29735.0)
+    assert near(cache.saved_pct ?? 0.0, 55651.0 * 100.0 / (55651.0 + 4185.0))
+
+    // A different model has a 10:1 discount and an 8x Ultrafast multiplier.
+    core.cycles.add_history_usage(mut cp.history, 3000, "gpt-6-astra", .Ultrafast, 0, 1_000_000, 0, 0.0, false)
+    let mixed = speed_window(cp, 25.0, "pro100").cache_stats()
+    assert near(mixed.saved_c ?? 0.0, 55651.0 + 1800.0)
+    assert near(mixed.hit_pct ?? 0.0, 225.7 * 100.0 / 226.78)
+}
+
+test "Codex cache: missing rates affect savings only, including all-unpriced windows" {
+    let cp = ingest.checkpoint.FileCheckpoint {}
+    core.cycles.add_history_usage(mut cp.history, 1000, "codex-auto-review", .Standard, 0, 3_000_000, 500_000, 0.0, false)
+    let unpriced = speed_window(cp, 10.0, "pro100").cache_stats()
+    assert unpriced.hit_pct == .Some(100.0) && unpriced.saved_c.is_none() && unpriced.saved_pct.is_none()
+    core.cycles.add_history_usage(mut cp.history, 2000, "gpt-6.3-astra", .Standard, 1_000_000, 1_000_000, 0, 0.0, false)
+    let mixed = speed_window(cp, 10.0, "pro100").cache_stats()
+    assert mixed.partial && mixed.hit_pct == .Some(80.0)
+    assert mixed.saved_c == .Some(190.0) && mixed.saved_pct == .Some(47.5)
+}
+
+test "Codex cache: pulse covers only the active account in the last 24 hours" {
+    let now = core.types.DAY_MS * 2
+    let cp = ingest.checkpoint.FileCheckpoint {}
+    cp.history.account_hash = .Some("active")
+    core.cycles.add_history_usage(mut cp.history, now - core.types.DAY_MS - 1000, "gpt-6.3-astra", .Standard, 0, 1000, 0, 0.0, false)
+    core.cycles.add_history_usage(mut cp.history, now - core.types.DAY_MS, "gpt-6.3-astra", .Fast, 10, 0, 0, 0.0, false)
+    core.cycles.add_history_usage(mut cp.history, now - 1000, "codex-auto-review", .Unknown, 0, 90, 100, 0.0, false)
+    core.cycles.add_history_usage(mut cp.history, now, "gpt-6.3-astra", .Standard, 1000, 0, 0, 0.0, false)
+    let other = ingest.checkpoint.FileCheckpoint {}
+    other.history.account_hash = .Some("other")
+    core.cycles.add_history_usage(mut other.history, now - 1000, "gpt-6.3-astra", .Standard, 3000, 0, 0, 0.0, false)
+    let api = app.state.ApiView {}
+    let _ = build_burn_curve(mut api, 0, now, false, [cp, other], .Some("active"), now)
+    assert api.cache_hit_24h == .Some(90.0)
 }
 
 test "Codex: a notification and its late detailed Fast alias are one charge" {

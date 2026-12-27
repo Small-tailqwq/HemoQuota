@@ -11,6 +11,17 @@ pub struct ModelCreditRate {
     pub output_per_m: f64
 }
 
+/// Scanner buckets already separate uncached input from cache reads.
+pub fn cache_hit_pct(uncached: u64, cached: u64) -> Option<f64> {
+    if uncached == 0 && cached == 0 { return .None }
+    .Some(cached.to_f64() * 100.0 / (uncached.to_f64() + cached.to_f64()))
+}
+
+/// Price the same input without the cache discount, keeping the request tier.
+pub fn ModelCreditRate.cache_savings(rate: ModelCreditRate, cached: u64, multiplier: u64) -> f64 {
+    cached.to_f64() * (rate.input_per_m - rate.cached_per_m) * multiplier.to_f64() / 1_000_000.0
+}
+
 /// Why a model row could not be converted into C-points.
 @derive(Copy, Eq, Show)
 pub enum CreditIssue {
@@ -37,6 +48,7 @@ pub struct SkippedModelCredit {
 @derive(Eq, Show)
 pub struct CreditSummary {
     pub used: f64
+    // Charged cache reads and their share of spend, retained in the packed window.
     pub cache: f64
     pub cached_tokens: u64
     pub skipped: Vec<SkippedModelCredit>

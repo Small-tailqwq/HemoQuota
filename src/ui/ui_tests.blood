@@ -31,6 +31,57 @@ test "formatters render Codex credits, percentages, USD, and bilingual durations
     assert fmt_duration_ms(0i64, true) == "已重置"
 }
 
+test "Codex cache: a cached window shows the hit rate and savings, not the charge share" {
+    let win = app.state.CodexWindowView {
+        used_c: 794.0, cache_c: 566.0, cache_share_pct: .Some(71.3),
+        models: [app.state.ModelCreditRow {
+            model: "gpt-6.3-astra", input_tokens: 640_000, cached_tokens: 56_600_000, output_tokens: 100_000,
+            used_c: 794.0, cache_c: 566.0,
+        }],
+    }
+    let cache = win.cache_stats()
+    assert cache_hit_text(cache.hit_pct) == "98.9%"
+    assert cache.saved_c == .Some(10754.0)
+    assert cache_savings_text(cache, .Zh, false) == "10.8k C · 93.1%"
+    assert cache_savings_text(cache, .En, false) == "10.8k credits · 93.1%"
+    assert cache_savings_text(cache, .En, true) == "10.8k · 93.1%"
+    assert cache_hit_text(core.credits.cache_hit_pct(0, 0)) == "--"
+    assert cache_hit_text(core.credits.cache_hit_pct(1, 0)) == "0.0%"
+    assert cache_hit_text(core.credits.cache_hit_pct(0, 1)) == "100.0%"
+    assert cache_savings_text(app.state.CodexCache {}, .Zh, false) == "--"
+    let tiny = app.state.CodexCache { saved_c: .Some(0.019), saved_pct: .Some(95.0) }
+    assert cache_savings_text(tiny, .Zh, false) == "<0.1 C · 95.0%"
+}
+
+test "Codex cache: dual cards show window savings and the 24h badge survives a unit switch" {
+    for lang in [app.state.Lang.Zh, app.state.Lang.En] {
+        let s = UiState.from_snapshot(app.state.demo_snapshot(lang), false)
+        s.snap.codex_5h.active = true
+        s.snap.codex_5h.remaining_ms = 60_000
+        let scene = ui.Scene.open<UiMsg>(512, 440.0, 960.0)
+        let sh = ui.FakeShell {}
+        let hero = ui.key("root").child("body_scroll").child("codex_hero")
+        let badge = hero.child("pulse_strip").child("pulse_head").child("cache")
+        let unit = ui.key("root").child("header").child("toolbar").child("btn_usd")
+        for usd in [false, true] {
+            if usd { scene.input_with(mut s, .Activate { id: unit }, draw_dashboard_window, on_scene) }
+            assert s.usd == usd
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+            assert scene.rect_of(badge).is_some()
+            for card in ["card_5h", "card_7d"] {
+                let metrics = hero.child("ring_grid").child(card).child("metrics")
+                assert scene.rect_of(metrics.child("hit_row")).is_some()
+                assert scene.rect_of(metrics.child("savings_row")).is_some() == !usd
+            }
+        }
+        s.api.cache_hit_24h = .None
+        s.bump_rev()
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        assert scene.rect_of(badge).is_none()
+    }
+}
+
 test "cycle history localizes stored reasons including older snapshots" {
     for (zh, en) in [
         ("计入", "Counted"), ("归属不明", "Unattributed"), ("记录不全", "Incomplete"),
