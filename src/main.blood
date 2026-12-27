@@ -519,6 +519,7 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     }
 
     update_tray_menu(st)
+    hemoquota.ffi.init_placement(store.config.app_data_dir())
     let tray_ok = hemoquota.ffi.tray_init(tray_tooltip_for(st), 0u64)
     st.tray_active = tray_ok
     defer { if tray_ok { hemoquota.ffi.tray_shutdown() } }

@@ -43,28 +43,23 @@ try {
 
     Write-Host "[HemoQuota] blood $($args -join ' ')"
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    if ($D3D12) {
-        & blood @args
-        $exitCode = $LASTEXITCODE
-    } else {
-        . (Join-Path $PSScriptRoot "prepare-ui.ps1")
-        $target = (New-Item -ItemType Directory -Force -Path "$repoRoot/target").FullName
-        $name = "build-" + [Guid]::NewGuid().ToString("N")
-        $stage = (New-Item -ItemType Directory -Path (Join-Path $target $name)).FullName
+    . (Join-Path $PSScriptRoot "prepare-ui.ps1")
+    $target = (New-Item -ItemType Directory -Force -Path "$repoRoot/target").FullName
+    $name = "build-" + [Guid]::NewGuid().ToString("N")
+    $stage = (New-Item -ItemType Directory -Path (Join-Path $target $name)).FullName
+    try {
+        New-HemoQuotaBuildTree -Root $repoRoot -Stage $stage -D3D12:$D3D12
+        Push-Location $stage
         try {
-            New-HemoQuotaBuildTree -Root $repoRoot -Stage $stage
-            Push-Location $stage
-            try {
-                & blood @args --db (Join-Path $stage "store")
-                $exitCode = $LASTEXITCODE
-            } finally {
-                Pop-Location
-            }
+            & blood @args --db (Join-Path $stage "store")
+            $exitCode = $LASTEXITCODE
         } finally {
-            $resolved = (Resolve-Path -LiteralPath $stage).Path
-            if ((Split-Path -Parent $resolved) -eq $target -and (Split-Path -Leaf $resolved) -eq $name) {
-                Remove-Item -LiteralPath $resolved -Recurse -Force
-            }
+            Pop-Location
+        }
+    } finally {
+        $resolved = (Resolve-Path -LiteralPath $stage).Path
+        if ((Split-Path -Parent $resolved) -eq $target -and (Split-Path -Leaf $resolved) -eq $name) {
+            Remove-Item -LiteralPath $resolved -Recurse -Force
         }
     }
     $sw.Stop()

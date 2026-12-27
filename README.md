@@ -13,6 +13,7 @@
 1. 下载 Windows x64 压缩包，解压后运行 HemoQuota.exe。首次启动会扫描本机日志。
 2. 单击系统托盘的血滴图标打开主窗口。如果找不到，请展开任务栏隐藏图标。
 3. 右键可显示悬浮条、立即刷新或退出。主窗口的关闭按钮会将程序收回托盘。菜单语言跟随界面语言。
+4. 从源码构建的 Windows 版支持按住悬浮条任意位置拖动，单击可打开仪表盘。首次打开时主窗口居中，悬浮条位于右上角。
 
 从旧版升级时请先退出 QuotaCycles。HemoQuota 使用独立的 `%APPDATA%\HemoQuota` 目录，保留旧版数据。直接运行 `HemoQuota.exe --view dashboard` 可在启动时打开主窗口。
 
@@ -71,7 +72,9 @@ Codex 的计价单位在中文界面称为「C 点」，英文界面沿用 Credi
 
 ## 内存与刷新
 
-纯托盘模式只保留托盘图标、统计摘要和后台任务。打开主窗口或悬浮条才创建对应的绘图资源，关闭后释放。重新打开主窗口时恢复本次运行中的位置、尺寸和滚动位置。
+纯托盘模式只保留托盘图标、统计摘要和后台任务。打开主窗口或悬浮条才创建对应的绘图资源，关闭后释放。同一次运行中重新打开主窗口会恢复滚动位置。
+
+Windows 会将主窗口的位置、尺寸和最大化状态，以及悬浮条的位置，分别保存在 `%APPDATA%\HemoQuota\window-positions.ini` 中。重启后或从托盘打开时，窗口在显示前恢复位置。原来的显示器断开后，窗口会移回可见区域。演示模式只在本次运行中记住位置。
 
 后台每分钟检查本地用量。完整账本保存成功后，程序通过只读文件映射保留日志索引，下次刷新再展开。保存失败或只能写入精简账本时，程序会保留内存中的索引。首次扫描和定时刷新时，内存会短暂升高。
 
@@ -88,10 +91,12 @@ blood lint
 ./scripts/build.ps1 -GuiSubsystem
 # 可选的离线集成测试需要 Python 3.9+
 python macOS/tests/logs_test.py ./target/HemoQuota.exe
+# 在 Windows 桌面用临时配置验证托盘重开、重启和悬浮条拖动
+python scripts/test-window-placement.py ./target/HemoQuota.exe
 ./target/HemoQuota.exe --demo
 ```
 
-构建脚本会运行 `blood check`，并在独立构建目录为锁定版本的 Blood UI 选择轻量绘图实现。原始依赖缓存保持不变。需要原版 Direct3D 12 渲染器时，可用 `./scripts/build.ps1 -GuiSubsystem -D3D12`。直接运行 `blood build` 使用上游渲染器，也会跳过图标和应用清单处理。
+构建脚本会运行 `blood check`，并在独立构建目录为锁定版本的 Blood UI 添加窗口显示前的定位步骤，默认选择轻量绘图实现。原始依赖缓存保持不变。需要原版 Direct3D 12 渲染器时，可用 `./scripts/build.ps1 -GuiSubsystem -D3D12`。直接运行 `blood build` 使用上游渲染器，跳过图标和应用清单处理，窗口只会在显示后恢复位置。
 
 演示模式使用示例数据。可用以下命令导出演示图或测试指定目录的扫描速度。
 

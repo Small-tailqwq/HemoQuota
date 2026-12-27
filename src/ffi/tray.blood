@@ -14,11 +14,16 @@ pub enum TrayAction {
 
 pub extern service TraySys {
     priv fn init(tooltip: [u8], wake_hwnd: u64) -> i32 = "hq_tray_init"
+    priv fn init_placement(layout_dir: [u8]) = "hq_init_placement"
     priv fn set_tooltip(tooltip: [u8]) -> i32 = "hq_tray_set_tooltip"
     priv fn set_vitality(pct_remaining: u32) -> i32 = "hq_tray_set_vitality"
     priv fn set_menu(english: u32, dashboard: u32, hud: u32, usd: u32) = "hq_tray_set_menu"
     priv fn poll_action() -> u32 = "hq_tray_poll_action"
     priv fn shutdown() = "hq_tray_shutdown"
+}
+
+pub fn init_placement(layout_dir: str) needs { TraySys } {
+    TraySys.init_placement(layout_dir)
 }
 
 pub fn tray_init(tooltip: str, wake_hwnd: u64) -> bool needs { TraySys } {
