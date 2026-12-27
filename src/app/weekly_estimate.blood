@@ -179,8 +179,18 @@ priv fn calibrate_week(
     // After eviction the ordinary ratio is correct at the crossing. Once
     // spending moves on, keep that first ratio until the meter moves again.
     if misses == 2 && w.used_c <= level.credits + 0.000001 && w.cost_usd <= level.usd + 0.000001 { return .None }
-    let full = if recent.is_empty() { level.credits * 100.0 / level.pct } else { weekly_median(move recent) }
-    if full < w.used_c { return .None }
+    let calibrated = !recent.is_empty() || misses == 2
+    let held = level.credits * 100.0 / level.pct
+    let full = if recent.is_empty() { held } else { weekly_median(move recent) }
+    // A level that opens above the median disproves it. Use that level's first ratio.
+    if full < level.credits { full = held }
+    if full < w.used_c {
+        if !calibrated { return .None }
+        // Spending cannot add credit before the meter moves. Stay at zero until then.
+        w.est_full_c = .Some(w.used_c)
+        w.remaining_c = .Some(0.0)
+        return if w.cost_usd > 0.0 { .Some(w.cost_usd) } else { .None }
+    }
     w.est_full_c = .Some(full)
     w.remaining_c = .Some(full - w.used_c)
     if level.usd > 0.0 { .Some(full * level.usd / level.credits) } else { .None }

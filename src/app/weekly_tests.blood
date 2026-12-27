@@ -370,3 +370,48 @@ test "weekly calibration: API cache is bounded, account scoped and expires at re
         assert store.weekly.load(svc.ledger_path, "alice", at + 40_000).limits.is_empty()
     }
 }
+
+test "weekly calibration: spending past the estimate stays at zero until the meter moves" {
+    let cp = empty_week()
+    week_tick(mut cp, 5.0, 49)
+    week_tick(mut cp, 6.0, 1)
+    week_tick(mut cp, 96.0, 905)
+    week_tick(mut cp, 98.0, 20)
+    // Capacity is estimated at 1000 C. The third reading crosses it mid-level.
+    for (delta, full, left) in [(24u64, 1000.0f64, 1.0f64), (1, 1000.0, 0.0), (2, 1002.0, 0.0), (5, 1007.0, 0.0)] {
+        week_tick(mut cp, 98.0, delta)
+        let w = week_window(cp, 98.0)
+        let usd = calibrate_week(mut w, cp.live_7d_ts_ms, [cp.clone()], "alice", "pro100", [])
+        assert near(w.est_full_c ?? 0.0, full) && near(w.remaining_c ?? -1.0, left)
+        assert near(usd ?? 0.0, full / 25.0)
+    }
+    // The next level supplies a new sample, so the estimate recovers by itself.
+    week_tick(mut cp, 99.0, 1)
+    let w = week_window(cp, 99.0)
+    assert calibrate_week(mut w, cp.live_7d_ts_ms, [cp.clone()], "alice", "pro100", []).is_some()
+    assert near(w.est_full_c ?? 0.0, (1000.0 + 100800.0 / 98.0) / 2.0)
+}
+
+test "weekly calibration: a level opening above the estimate holds its own first ratio" {
+    let cp = empty_week()
+    week_tick(mut cp, 5.0, 39)
+    week_tick(mut cp, 6.0, 1)
+    // The 800 C estimate is disproved by 850 C at 85%, before a second mismatch.
+    week_tick(mut cp, 85.0, 810)
+    for (delta, left) in [(0u64, 150.0f64), (4, 146.0)] {
+        week_tick(mut cp, 85.0, delta)
+        let w = week_window(cp, 85.0)
+        let usd = calibrate_week(mut w, cp.live_7d_ts_ms, [cp.clone()], "alice", "pro100", [])
+        assert near(w.est_full_c ?? 0.0, 1000.0) && near(w.remaining_c ?? 0.0, left)
+        assert near(usd ?? 0.0, 40.0)
+    }
+}
+
+test "weekly calibration: late first usage before calibration keeps the ordinary ratio" {
+    let cp = empty_week()
+    week_tick(mut cp, 5.0, 1)
+    week_tick(mut cp, 5.0, 49)
+    let w = week_window(cp, 5.0)
+    assert calibrate_week(mut w, cp.live_7d_ts_ms, [cp.clone()], "alice", "pro100", []).is_none()
+    assert near(w.est_full_c ?? 0.0, 1000.0)
+}
