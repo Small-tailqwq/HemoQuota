@@ -16,7 +16,11 @@ pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
     let rem_5h = remaining_pct_f64(s.snap.codex_5h.used_pct)
     let rem_7d = remaining_pct_f64(s.snap.codex_7d.used_pct)
     let primary_rem = if has_5h { rem_5h } else { rem_7d }
-    let accent = vitality_color(primary_rem)
+    let cl = if s.snap.claude_5h.active { s.snap.claude_5h } else { s.snap.claude_7d }
+    let has_codex = has_5h || s.snap.codex_7d.active
+    let accent = if has_codex { vitality_color(primary_rem) }
+        else if cl.active { claude_vitality_color(remaining_pct_f64(cl.used_pct)) }
+        else { c_quiet() }
     let shell_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0), ..style_hud_shell(accent) })
     let label_st = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
     let val_pri_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO), color: .Some(accent) })
@@ -35,8 +39,7 @@ pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
     }
     let strip_w = std.num.max<f32>(120.0, vw - 22.0)
 
-    if !has_5h && !s.snap.codex_7d.active {
-        let cl = if s.snap.claude_5h.active { s.snap.claude_5h } else { s.snap.claude_7d }
+    if !has_codex {
         let state = if cl.active {
             let period = if s.snap.claude_5h.active { "5h" } else { "7d" }
             "Claude $period · ${fmt_pct_int(remaining_pct_f64(cl.used_pct))} · ${fmt_duration_ms(cl.remaining_ms, is_zh(lang))}"
@@ -74,8 +77,10 @@ pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
             } else {
                 v.text("k7", "7d", label_st)
                 v.text("v7", fmt_pct_int(rem_7d), val_pri_st)
-                v.text("sep1", "·", label_st)
-                v.text("vc", rem_7d_c_str, val_sec_st)
+                if amounts.left.is_some() {
+                    v.text("sep1", "·", label_st)
+                    v.text("vc", rem_7d_c_str, val_sec_st)
+                }
             }
             v.space()
             v.text("rst", reset_str, time_st)

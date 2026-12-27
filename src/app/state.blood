@@ -96,6 +96,7 @@ pub struct CodexWindowView {
     pub used_c: f64 = 0.0
     pub est_full_c: Option<f64> = .None
     pub remaining_c: Option<f64> = .None
+    // Existing ledger fields measure the cost of cache reads. Derive savings from models.
     pub cache_c: f64 = 0.0
     pub cache_share_pct: Option<f64> = .None
     pub approximate: bool = false
@@ -106,6 +107,40 @@ pub struct CodexWindowView {
     pub cost_usd: f64 = 0.0
     pub alert: AlertLevel = .Healthy
     pub models: Vec<ModelCreditRow> = []
+}
+
+@derive(Copy, Default)
+pub struct CodexCache {
+    pub hit_pct: Option<f64> = .None
+    pub saved_c: Option<f64> = .None
+    pub saved_pct: Option<f64> = .None
+    pub partial: bool = false
+}
+
+/// Derive metrics from all rows, including those outside the visible top four.
+/// This also works on first paint with a snapshot saved by an earlier build.
+pub fn CodexWindowView.cache_stats(win: CodexWindowView) -> CodexCache {
+    let stats = CodexCache {}
+    let uncached = 0u64
+    let cached = 0u64
+    let saved = 0.0
+    let used = 0.0
+    for row in win.models {
+        uncached += row.input_tokens
+        cached += row.cached_tokens
+        if !row.unpriced && core.credits.lookup_credit_rate(row.model) is .Some(rate) {
+            saved += rate.cache_savings(row.cached_tokens, row.multiplier)
+            used += row.used_c
+        } else {
+            stats.partial = true
+        }
+    }
+    stats.hit_pct = core.credits.cache_hit_pct(uncached, cached)
+    if used + saved > 0.0 {
+        stats.saved_c = .Some(saved)
+        stats.saved_pct = .Some(100.0 * saved / (used + saved))
+    }
+    stats
 }
 
 /// One historical or active 7d cycle point for the Allowance Trend chart.

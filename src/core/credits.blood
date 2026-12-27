@@ -11,6 +11,17 @@ pub struct ModelCreditRate {
     pub output_per_m: f64
 }
 
+/// Scanner buckets already separate uncached input from cache reads.
+pub fn cache_hit_pct(uncached: u64, cached: u64) -> Option<f64> {
+    if uncached == 0 && cached == 0 { return .None }
+    .Some(cached.to_f64() * 100.0 / (uncached.to_f64() + cached.to_f64()))
+}
+
+/// Price the same input without the cache discount, keeping the request tier.
+pub fn ModelCreditRate.cache_savings(rate: ModelCreditRate, cached: u64, multiplier: u64) -> f64 {
+    cached.to_f64() * (rate.input_per_m - rate.cached_per_m) * multiplier.to_f64() / 1_000_000.0
+}
+
 /// Why a model row could not be converted into C-points.
 @derive(Copy, Eq, Show)
 pub enum CreditIssue {
@@ -37,6 +48,7 @@ pub struct SkippedModelCredit {
 @derive(Eq, Show)
 pub struct CreditSummary {
     pub used: f64
+    // Charged cache reads and their share of spend, retained in the packed window.
     pub cache: f64
     pub cached_tokens: u64
     pub skipped: Vec<SkippedModelCredit>
@@ -232,6 +244,8 @@ pub fn credit_summary(models: [core.types.CycleModel], pct: f64, eligible: bool)
     })
 }
 
+pub const LONG_PROMPT_LIMIT: u64 = 272_000
+
 /// Secondary reference API USD pricing (`src/main/modelPricing.ts`) for optional USD display.
 /// Includes OpenAI 272,000-token long-context multiplier (`2x` input/cache, `1.5x` output).
 pub fn estimate_api_cost_usd(
@@ -242,6 +256,26 @@ pub fn estimate_api_cost_usd(
     output_tokens: u64,
     cache_write_tokens: u64,
 ) -> f64 {
+    api_quote(model_raw, timestamp_ms, input_tokens, cached_tokens, output_tokens, cache_write_tokens, true).0
+}
+
+/// Older ledgers can combine short requests into a bucket above the prompt
+/// threshold. Check the stored per-request cost before applying a surcharge.
+pub fn api_cache_savings(b: core.cycles.HistoryBucket) -> Option<f64> {
+    let (cost, saved) = api_quote(b.model, b.timestamp_ms, b.input, b.cached, b.output, 0, true)
+    if b.input + b.cached <= LONG_PROMPT_LIMIT || (cost >= b.cost_usd - 1e-9 && cost <= b.cost_usd + 1e-9) {
+        return saved
+    }
+    let (short_cost, short_saved) = api_quote(b.model, b.timestamp_ms, b.input, b.cached, b.output, 0, false)
+    if short_cost >= b.cost_usd - 1e-9 && short_cost <= b.cost_usd + 1e-9 { return short_saved }
+    // The original split of cache reads across different price tiers is lost.
+    .None
+}
+
+priv fn api_quote(
+    model_raw: str, timestamp_ms: i64, input_tokens: u64, cached_tokens: u64,
+    output_tokens: u64, cache_write_tokens: u64, allow_long: bool,
+) -> (f64, Option<f64>) {
     let m: str = core.types.ascii_lower(model_raw.trim())
     let gpt56_cut_ms: i64 = 1_785_369_600_000
     let sonnet5_std_ms: i64 = 1_788_220_800_000
@@ -252,6 +286,7 @@ pub fn estimate_api_cost_usd(
     let r_cw: f64 = 3.75
     let r_cr: f64 = 0.3
     let long_ctx_eligible: bool = false
+    let known_rate = true
 
     if m == "gpt-6-astra" {
         r_in = 10.0; r_out = 50.0; r_cw = 12.5; r_cr = 1.0; long_ctx_eligible = true
@@ -317,10 +352,13 @@ pub fn estimate_api_cost_usd(
         r_in = 2.0; r_out = 8.0; r_cw = 0.0; r_cr = 0.5
     } else if m.starts_with("gpt") || m == "codex" {
         r_in = 2.5; r_out = 15.0; r_cw = 2.5; r_cr = 0.25
+        known_rate = false
+    } else {
+        known_rate = false
     }
 
     let prompt_tokens: u64 = input_tokens + cache_write_tokens + cached_tokens
-    let long_ctx: bool = long_ctx_eligible && prompt_tokens > 272_000
+    let long_ctx: bool = allow_long && long_ctx_eligible && prompt_tokens > LONG_PROMPT_LIMIT
     let in_mult: f64 = if long_ctx { 2.0 } else { 1.0 }
     let out_mult: f64 = if long_ctx { 1.5 } else { 1.0 }
 
@@ -328,5 +366,8 @@ pub fn estimate_api_cost_usd(
         + output_tokens.to_f64() * (r_out * out_mult)
         + cache_write_tokens.to_f64() * (r_cw * in_mult)
         + cached_tokens.to_f64() * (r_cr * in_mult)
-    total / 1_000_000.0
+    let saved: Option<f64> = if known_rate {
+        .Some(cached_tokens.to_f64() * (r_in - r_cr) * in_mult / 1_000_000.0)
+    } else { .None }
+    (total / 1_000_000.0, saved)
 }

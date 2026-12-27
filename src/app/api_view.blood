@@ -23,7 +23,9 @@ pub struct ApiView {
     pub weekly_usd: Option<f64> = .None
     pub groups: Vec<ApiHistory> = []
     pub burn: Vec<f64> = []
-    pub saved: f64 = 0.0
+    pub cache_hit_24h: Option<f64> = .None
+    pub saved: Option<f64> = .None
+    pub saved_partial: bool = false
 }
 
 /// Compute percentiles from costs of the same eligible closed weeks as the C series.

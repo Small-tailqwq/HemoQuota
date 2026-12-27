@@ -363,6 +363,12 @@ void hq_tray_set_menu(uint32_t english, uint32_t dashboard, uint32_t hud, uint32
     }
 }
 
+// AppKit manages window frame autosaving through NSUserDefaults.
+void hq_init_placement(const uint8_t *layout_dir, size_t layout_len) {
+    (void)layout_dir;
+    (void)layout_len;
+}
+
 int32_t hq_tray_init(const uint8_t *bytes, size_t count, uint64_t wake_hwnd) {
     (void)wake_hwnd;
     if (!NSThread.isMainThread) return -1;

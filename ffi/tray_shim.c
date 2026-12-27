@@ -1,8 +1,8 @@
 #include "tray_shim.h"
+#include "window_placement.h"
 
 #include <windows.h>
 #include <shellapi.h>
-#include <commctrl.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -42,9 +42,6 @@ typedef struct {
 static TrayState g_tray = {0};
 static UINT taskbar_created;
 static DWORD ui_thread_id;
-// The main window is destroyed when hidden. Only its placement survives.
-static bool icon_pending = true;
-static WINDOWPLACEMENT dashboard_placement;
 
 // The Blood Win32 host waits for messages as well as frame and timer events.
 static void hq_wake_ui(void) {
@@ -416,51 +413,9 @@ int32_t hq_tray_set_vitality(uint32_t pct_remaining) {
     return 0;
 }
 
-// The Blood Win32 shell translates one detent into 24 logical points.
-// Accelerate standard wheel ticks while preserving fine trackpad input.
-static LRESULT CALLBACK dashboard_scroll(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
-                                         UINT_PTR id, DWORD_PTR data) {
-    (void)data;
-    if (msg == WM_MOUSEWHEEL && !(LOWORD(wp) & (MK_CONTROL | MK_SHIFT))) {
-        int delta = (short)HIWORD(wp);
-        if (delta % WHEEL_DELTA == 0 && delta >= -10922 && delta <= 10922)
-            wp = MAKEWPARAM(LOWORD(wp), (WORD)(delta * 3));
-    }
-    if (msg == WM_DESTROY) {
-        WINDOWPLACEMENT placement = {.length = sizeof(placement)};
-        if (GetWindowPlacement(hwnd, &placement)) {
-            placement.showCmd = placement.showCmd == SW_SHOWMAXIMIZED ||
-                (placement.flags & WPF_RESTORETOMAXIMIZED) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
-            placement.flags = 0;
-            dashboard_placement = placement;
-        }
-    }
-    if (msg == WM_NCDESTROY) {
-        icon_pending = true;
-        RemoveWindowSubclass(hwnd, dashboard_scroll, id);
-    }
-    return DefSubclassProc(hwnd, msg, wp, lp);
-}
-
-static BOOL CALLBACK set_dashboard_icon(HWND hwnd, LPARAM unused) {
-    (void)unused;
-    wchar_t title[32];
-    GetWindowTextW(hwnd, title, 32);
-    if (wcscmp(title, L"HemoQuota") != 0) return TRUE;
-    SetWindowSubclass(hwnd, dashboard_scroll, 1, 0);
-    if (dashboard_placement.length) SetWindowPlacement(hwnd, &dashboard_placement);
-    HINSTANCE app = GetModuleHandleW(NULL);
-    HICON large = (HICON)LoadImageW(app, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, LR_SHARED);
-    HICON small = (HICON)LoadImageW(app, MAKEINTRESOURCEW(101), IMAGE_ICON, 16, 16, LR_SHARED);
-    if (large) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)large);
-    if (small) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small);
-    return FALSE;
-}
-
 uint32_t hq_tray_poll_action(void) {
-    if (icon_pending && (InterlockedCompareExchange(&menu_state, 0, 0) & 2)) {
-        icon_pending = EnumThreadWindows(GetCurrentThreadId(), set_dashboard_icon, 0) != FALSE;
-    }
+    // Unstaged Blood builds do not have the pre-show callback.
+    hq_attach_unmanaged_windows(InterlockedCompareExchange(&menu_state, 0, 0));
     if (!g_tray.lock_init) return HQ_TRAY_ACT_NONE;
     uint32_t act = HQ_TRAY_ACT_NONE;
     EnterCriticalSection(&g_tray.lock);

@@ -206,6 +206,24 @@ priv fn checkpoint_matches_account(cp: ingest.checkpoint.FileCheckpoint, active_
     }
 }
 
+/// Without credentials, display the owner of the newest still-active local
+/// meter. Use that same account for both windows, the plan and the burn curve.
+priv fn local_meter_owner(checkpoints: [ingest.checkpoint.FileCheckpoint], now_ms: i64) -> Option<str> {
+    let newest = 0i64
+    let owner: Option<str> = .None
+    for cp in checkpoints {
+        if cp.history.external || cp.history.account_hash.is_none() { continue }
+        let five = if cp.live_5h_pct.is_some() && cp.live_5h_reset_ms > now_ms { cp.live_5h_ts_ms } else { 0 }
+        let week = if cp.live_7d_pct.is_some() && cp.live_7d_reset_ms > now_ms { cp.live_7d_ts_ms } else { 0 }
+        let stamp = std.num.max<i64>(five, week)
+        if stamp > 0 && stamp <= now_ms && stamp >= newest {
+            owner = cp.history.account_hash.clone()
+            newest = stamp
+        }
+    }
+    owner
+}
+
 /// Use an opaque account + plan key. Without a login, a single recent
 /// local account is usable, but a mix cannot be calibrated reliably.
 priv fn pin_scope(
@@ -314,6 +332,10 @@ priv fn build_burn_curve(
     let span_ms: i64 = core.types.DAY_MS
     let start_ms: i64 = now_ms - span_ms
     let step_ms: i64 = span_ms / 16
+    let input_24h = 0u64
+    let cached_24h = 0u64
+    let saved = 0.0
+    let has_usage = false
 
     for cp in checkpoints {
         if cp.history.external || !checkpoint_matches_account(cp, active_account) { continue }
@@ -321,12 +343,16 @@ priv fn build_burn_curve(
             if b.timestamp_ms > api.readings.latest_usage_ms && b.timestamp_ms <= now_ms {
                 api.readings.latest_usage_ms = b.timestamp_ms
             }
-            if b.cached > 0 && b.timestamp_ms >= cycle_start && b.timestamp_ms < cycle_end {
-                let uncached = core.credits.estimate_api_cost_usd(b.model, b.timestamp_ms, b.input + b.cached, 0, b.output, 0)
-                let actual = core.credits.estimate_api_cost_usd(b.model, b.timestamp_ms, b.input, b.cached, b.output, 0)
-                api.saved += std.num.max<f64>(0.0, uncached - actual)
+            if b.timestamp_ms >= cycle_start && b.timestamp_ms < cycle_end {
+                has_usage = true
+                if b.cached > 0 {
+                    if core.credits.api_cache_savings(b) is .Some(discount) { saved += discount }
+                    else { api.saved_partial = true }
+                }
             }
             if b.timestamp_ms < start_ms || b.timestamp_ms >= now_ms { continue }
+            input_24h += b.input
+            cached_24h += b.cached
             // The badge summarizes confirmed speeds in the displayed 24h.
             // Unknown rows are still explicitly flagged on the model breakdown.
             if b.speed != .Unknown && b.tokens > 0 {
@@ -357,6 +383,8 @@ priv fn build_burn_curve(
         }
     }
 
+    api.cache_hit_24h = core.credits.cache_hit_pct(input_24h, cached_24h)
+    api.saved = if has_usage && (!api.saved_partial || saved > 0.0) { .Some(saved) } else { .None }
     let peak = 0.0
     for v in api.burn { if v > peak { peak = v } }
     if peak > 0.0 { for i in 0..16 { api.burn[i] = api.burn[i] / peak } }
@@ -629,10 +657,8 @@ pub fn AppService.refresh(
                 record_api_week(mut svc, u, now_ms)
             }
             svc.last_codex_res = .Some(usage_res)
-            let reset_res: hemoquota.net.CodexResetCreditsResult = hemoquota.net.fetch_codex_reset_credits(creds, p_mode)
-            if reset_res.data.is_some() {
-                svc.last_reset_res = .Some(reset_res)
-            }
+            // Reuse the balance between polls, but hide it after a failed refresh.
+            svc.last_reset_res = .Some(hemoquota.net.fetch_codex_reset_credits(creds, p_mode))
         }
     }
 
@@ -1056,7 +1082,10 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
     // a current window or a burn curve from them.
     let visible_count: u64 = if svc.config.codex_enabled { svc.ledger.checkpoints.len() } else { 0 }
     let visible_checkpoints: [ingest.checkpoint.FileCheckpoint] = svc.ledger.checkpoints.view_of()[0..visible_count]
-    let (lr5, lr7, lrt) = pick_latest_codex_fallback(visible_checkpoints, active_acct_hash)
+    // Only the authenticated account may override the mixed-account pin guard.
+    let display_account = if active_acct_hash.is_some() { active_acct_hash.clone() }
+        else { local_meter_owner(visible_checkpoints, now_ms) }
+    let (lr5, lr7, lrt) = pick_latest_codex_fallback(visible_checkpoints, display_account)
     if lr5.0.is_some() {
         best_5h_ts = lr5.2
         fb_5h = lr5.0
@@ -1120,7 +1149,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
                 let combined: Vec<core.types.TimeInterval> = core.skydive.merge_activity(existing.view_of(), merged_pts.view_of())
                 for iv in prof.intervals { combined.push(iv) }
                 sky_by_acct.insert(owner.clone(), combined.clone())
-                if active_acct_hash is .Some(act) && act == owner {
+                if display_account is .Some(act) && act == owner {
                     active_sky_intervals = combined
                 }
             }
@@ -1144,7 +1173,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
         codex_plan_raw,
         .None,
         visible_checkpoints,
-        active_acct_hash,
+        display_account,
         svc.config,
         now_ms,
     )
@@ -1157,7 +1186,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
         codex_plan_raw,
         sky_7d,
         visible_checkpoints,
-        active_acct_hash,
+        display_account,
         svc.config,
         now_ms,
     )
@@ -1205,7 +1234,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
     let active_reset_opt: Option<i64> = if codex_7d_reset > now_ms { .Some(codex_7d_reset) } else { .None }
     let account_summaries: Vec<core.account_estimate.AccountPlanSummary> = core.account_estimate.group_accounts(
         histories.view_of(),
-        active_acct_hash,
+        display_account,
         now_ms,
         active_reset_opt,
         sky_by_acct,
@@ -1347,7 +1376,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
     let norm_plan: str = core.account_estimate.normalize_plan(codex_plan_raw)
     let (burn_curve, speed_tier) = build_burn_curve(
         mut api, codex_7d_view.start_ms, codex_7d_view.resets_at_ms,
-        core.types.is_business_plan(codex_plan_raw), svc.ledger.checkpoints.view_of()[0..visible_count], active_acct_hash, now_ms,
+        core.types.is_business_plan(codex_plan_raw), svc.ledger.checkpoints.view_of()[0..visible_count], display_account, now_ms,
     )
     svc.api = move api
     snap.codex_plan_key = norm_plan.clone()
@@ -1564,7 +1593,7 @@ pub fn pick_latest_codex_fallback(
     let best_plan_ts: i64 = 0
 
     for cp in checkpoints {
-        if !checkpoint_matches_account(cp, active_account) { continue }
+        if cp.history.external || !checkpoint_matches_account(cp, active_account) { continue }
         if cp.live_5h_pct.is_some() && cp.live_5h_ts_ms >= best_5h_ts {
             best_5h_ts = cp.live_5h_ts_ms
             best_5h_pct = cp.live_5h_pct

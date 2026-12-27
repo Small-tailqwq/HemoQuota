@@ -249,9 +249,11 @@ pub fn add_history_usage(
 
     if merge_tail && !history.usage.is_empty() {
         let i = history.usage.len() - 1
+        // Repricing a combined bucket must not turn short prompts into a long one.
         if history.usage[i].timestamp_ms == sec_ms
             && history.usage[i].model == model
-            && history.usage[i].speed == speed {
+            && history.usage[i].speed == speed
+            && history.usage[i].input + history.usage[i].cached + input + cached <= core.credits.LONG_PROMPT_LIMIT {
             history.usage[i].input += input
             history.usage[i].cached += cached
             history.usage[i].output += output

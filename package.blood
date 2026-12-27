@@ -19,7 +19,7 @@ Package {
             frameworks: ["Foundation", "AppKit", "CFNetwork", "Security", "LocalAuthentication", "CoreServices"]
         }
         windows: Link {
-            c_sources: ["ffi/winhttp_shim.c", "ffi/winsqlite_ro.c", "ffi/tray_shim.c"]
+            c_sources: ["ffi/winhttp_shim.c", "ffi/winsqlite_ro.c", "ffi/tray_shim.c", "ffi/window_placement.c"]
             include_dirs: ["ffi"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
             libs: ["winhttp", "shell32", "comctl32", "user32", "gdi32", "advapi32"]
