@@ -31,7 +31,7 @@ pub struct LiveCycleRow {
     pub full_usd: Option<f64> = .None
 }
 
-/// Historical rate-limit sample aggregated per reset timestamp (`Sample` in `cycleHistory.ts`).
+/// First and last observations of a weekly meter level. Older ledgers can span several levels.
 @derive(Eq, Show, Default, bind.Pack)
 pub struct LimitSample {
     pub reset_ms: i64 = 0
@@ -176,8 +176,8 @@ pub fn sample_claude(mut rows: Vec<LiveCycleRow>, x: CyclePoint) {
     }
 }
 
-/// Record one weekly rate-limit observation into `CodexHistory`.
-/// Exact port of `observeWeek(history, payload, time)` in `src/main/providers/codex/cycleHistory.ts`.
+/// Keep both sides of integer transitions even when several arrive in one scan.
+/// Fractional readings share one record per reset and keep their original precision.
 pub fn observe_week(
     mut history: CodexHistory,
     limit_id: str,
@@ -193,8 +193,13 @@ pub fn observe_week(
     if time_ms < reset_ms - WEEK_MS - RESET_DRIFT_MS || time_ms > reset_ms + RESET_DRIFT_MS { return }
     if used_pct < 0.0 || used_pct > 100.0 { return }
 
-    for i in 0..history.limits.len() {
-        if history.limits[i].reset_ms == reset_ms {
+    let i = history.limits.len()
+    while i > 0 {
+        i -= 1
+        let pct = history.limits[i].pct
+        if history.limits[i].reset_ms == reset_ms &&
+            (pct == used_pct || (pct != std.f64.round(pct) && used_pct != std.f64.round(used_pct))) &&
+            (plan.is_empty() || history.limits[i].plan.is_empty() || history.limits[i].plan == plan) {
             if time_ms < history.limits[i].first_ms {
                 history.limits[i].first_ms = time_ms
                 history.limits[i].first_pct = used_pct

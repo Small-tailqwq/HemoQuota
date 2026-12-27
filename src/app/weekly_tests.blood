@@ -1,0 +1,163 @@
+namespace app.service
+
+priv const WEEK_RESET: i64 = 1_800_000_000_000
+
+/// A truncated remaining meter first shows 87% at the 12% boundary.
+priv fn week_fixture(per_point: u64) -> ingest.checkpoint.FileCheckpoint {
+    let cp = ingest.checkpoint.FileCheckpoint {}
+    cp.history.account_hash = .Some("alice")
+    cp.history.account_scoped = true
+    cp.live_plan = "pro100"
+    cp.live_7d_reset_ms = WEEK_RESET
+    let spent = 0u64
+    for i in 0..6 {
+        for after in [false, true] {
+            let amount = (8u64 + i) * per_point - if after { 0u64 } else { 2u64 }
+            let delta = amount - spent
+            let at = WEEK_RESET - 200_000 + i.to_i64() * 10_000 + if after { 2000i64 } else { 0i64 }
+            let pct = 8.0 + i.to_f64() + if after { 1.0 } else { 0.0 }
+            core.cycles.add_history_usage(mut cp.history, at, "gpt-6.3-astra", .Standard,
+                0, 0, delta * 1000, delta.to_f64() / 25.0, true)
+            core.cycles.observe_week(mut cp.history, "codex", 10_080, WEEK_RESET / 1000, pct, "pro100", at)
+            cp.live_7d_ts_ms = at
+            cp.live_7d_pct = .Some(pct)
+            spent = amount
+        }
+    }
+    cp
+}
+
+priv fn week_window(cp: ingest.checkpoint.FileCheckpoint, pct: f64) -> app.state.CodexWindowView {
+    build_codex_window_view(core.cycles.CODEX_7D_KEY, "7d", core.cycles.WEEK_MS, .Some(pct),
+        WEEK_RESET, "pro100", .None, [cp.clone()], .Some("alice"), app.state.AppConfig {}, WEEK_RESET - 1000)
+}
+
+test "weekly calibration: integer crossings survive batched logs, repricing and ledger reload" {
+    provide { std.sys.MemFs } {
+        let svc = AppService.init_with_paths("/cfg", "/ledger")
+        svc.pin_account = .Some("alice")
+        for price in [10u64, 290u64, 355u64] {
+            let cp = week_fixture(price)
+            let full = price.to_f64() * 100.0
+            assert cp.history.limits.len() == 7
+            let other = cp.clone()
+            other.history.account_hash = .Some("bob")
+            svc.ledger.checkpoints = [move cp, move other]
+            let data = store.snapshot.encode_ledger(svc.ledger)
+            let .Some(ledger) = store.snapshot.decode_ledger(data.view_of()) else { assert false; return }
+            svc.ledger = move ledger
+            let snap = app.state.AppSnapshot {}
+            fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 60_000)
+            assert snap.codex_7d.used_pct == 14.0
+            assert near(snap.codex_7d.est_full_c ?? 0.0, full)
+            assert near(svc.api.weekly_usd ?? 0.0, full / 25.0)
+            let left = snap.codex_7d.remaining_c ?? 0.0
+            // Usage arrives before another quota reading.
+            core.cycles.add_history_usage(mut svc.ledger.checkpoints[0].history,
+                WEEK_RESET - 90_000, "gpt-6.3-astra", .Standard, 0, 0, 3000, 0.12, true)
+            fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 50_000)
+            assert near(snap.codex_7d.est_full_c ?? 0.0, full)
+            assert near(snap.codex_7d.remaining_c ?? 0.0, left - 3.0)
+            for j in 0..svc.ledger.checkpoints[0].history.usage.len() {
+                svc.ledger.checkpoints[0].history.usage[j].speed = .Fast
+            }
+            fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 40_000)
+            assert near(snap.codex_7d.est_full_c ?? 0.0, full * 2.0)
+            assert near(svc.api.weekly_usd ?? 0.0, full / 25.0)
+        }
+    }
+}
+
+test "weekly calibration: median keeps only the last five first crossings" {
+    let cp = week_fixture(10)
+    // An extra 12 C before all six crossings gives estimates 1150, 1133,
+    // 1120, 1109, 1100 and 1092. The first estimate falls out of the window.
+    core.cycles.add_history_usage(mut cp.history, WEEK_RESET - 210_000,
+        "gpt-6.3-astra", .Standard, 0, 0, 12_000, 0.48, true)
+    let w = week_window(cp, 14.0)
+    let at = cp.live_7d_ts_ms
+    assert calibrate_week(mut w, at, [cp], "alice", "pro100", []).is_some()
+    assert near(w.est_full_c ?? 0.0, 12200.0 / 11.0)
+}
+
+test "weekly calibration: API readings stay scoped to the plan and reset" {
+    let cp = week_fixture(10)
+    let api = core.cycles.CodexHistory {}
+    let payload = hemoquota.net.CodexUsagePayload { plan: "pro100", credits: .None, windows: [
+        hemoquota.net.CodexQuotaWindow { duration_ms: core.cycles.WEEK_MS, used_pct: 0.0, resets_at_ms: .Some(WEEK_RESET) },
+    ] }
+    for s in cp.history.limits {
+        payload.windows[0].used_pct = s.pct
+        observe_api_week(mut api, payload, s.first_ms)
+        observe_api_week(mut api, payload, s.last_ms)
+    }
+    cp.history.limits = []
+    let w = week_window(cp, 14.0)
+    assert calibrate_week(mut w, cp.live_7d_ts_ms, [cp.clone()], "alice", "pro100", api.limits.view_of()).is_some()
+    assert near(w.est_full_c ?? 0.0, 1000.0)
+    payload.plan = "business"
+    observe_api_week(mut api, payload, WEEK_RESET - 5000)
+    assert api.limits.len() == 1 && api.limits[0].plan == "business"
+    payload.windows[0].resets_at_ms = .Some(WEEK_RESET + core.cycles.WEEK_MS)
+    payload.windows[0].used_pct = 0.0
+    observe_api_week(mut api, payload, WEEK_RESET + 1000)
+    assert api.limits.len() == 1 && api.limits[0].pct == 0.0
+}
+
+test "weekly calibration: 88 to 87 uses 12 percent once despite stale sessions and skipped levels" {
+    provide { std.sys.MemFs } {
+        let svc = AppService.init_with_paths("/cfg", "/ledger")
+        let cp = week_fixture(290)
+        cp.history.limits = []
+        cp.history.usage = []
+        let at = WEEK_RESET - 200_000
+        let used = 0u64
+        let snap = app.state.AppSnapshot {}
+        // The meter can move just after the charge, with no new tokens on that line.
+        for (pct, spend) in [(12.0f64, 3480u64), (13.0, 3480), (12.0, 3510),
+            (13.0, 3540), (13.0, 3580), (16.0, 4490)] {
+            at += 5000
+            core.cycles.add_history_usage(mut cp.history, at, "gpt-6.3-astra", .Standard,
+                0, 0, (spend - used) * 1000, (spend - used).to_f64() / 25.0, true)
+            core.cycles.observe_week(mut cp.history, "codex", 10_080, WEEK_RESET / 1000, pct, "pro100", at)
+            cp.live_7d_pct = .Some(pct)
+            cp.live_7d_ts_ms = at
+            svc.ledger.checkpoints = [cp.clone()]
+            fill_codex(mut svc, mut snap, "/home", at + 1000)
+            assert snap.codex_7d.used_pct == pct
+            assert near(snap.codex_7d.est_full_c ?? 0.0, 29_000.0)
+            assert near(snap.codex_7d.remaining_c ?? 0.0, 29_000.0 - spend.to_f64())
+            used = spend
+        }
+        assert cp.history.limits.len() == 3
+    }
+}
+
+test "weekly calibration: only collapsed integer observations in the open week require replay" {
+    let cp = week_fixture(290)
+    let idx = ingest.speed_journal.SpeedJournalIndex.empty()
+    assert !cp.needs_reindex(idx, WEEK_RESET - 1)
+    cp.history.limits[0].pct = 14.0
+    cp.history.limits[0].peak_pct = 14.0
+    assert cp.needs_reindex(idx, WEEK_RESET - 1)
+    assert !cp.needs_reindex(idx, WEEK_RESET)
+    cp.history.limits = []
+    for pct in [12.25f64, 12.75, 13.5] {
+        core.cycles.observe_week(mut cp.history, "codex", 10_080, WEEK_RESET / 1000, pct, "pro100", WEEK_RESET - 2000)
+    }
+    assert cp.history.limits.len() == 1 && !cp.needs_reindex(idx, WEEK_RESET - 1)
+}
+
+test "weekly calibration: leave precise, shared, exhausted or ambiguous windows alone" {
+    let cp = week_fixture(10)
+    for pct in [4.0f64, 13.75, 14.0, 100.0] {
+        let w = week_window(cp, pct)
+        if pct == 14.0 { w.net_pct -= 1.0 }
+        let original = w.clone()
+        assert calibrate_week(mut w, cp.live_7d_ts_ms, [cp.clone()], "alice", "pro100", []).is_none()
+        assert w == original
+    }
+    cp.history.account_scoped = false
+    let w = week_window(cp, 14.0)
+    assert calibrate_week(mut w, cp.live_7d_ts_ms, [cp], "alice", "pro100", []).is_none()
+}

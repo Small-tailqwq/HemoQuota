@@ -20,6 +20,7 @@ pub struct AppService {
     pin_account: Option<str> = .None
     pin_auth: str = ""
     codex_marker: Option<str> = .None
+    api_week: core.cycles.CodexHistory = core.cycles.CodexHistory {}
     claude_marker: Option<str> = .None
 }
 
@@ -104,6 +105,7 @@ pub fn AppService.reset_cache(mut svc: AppService) needs { std.sys.Fs } {
     svc.last_save = .Failed
     svc.pin_account = .None
     svc.pin_auth = ""
+    svc.api_week = core.cycles.CodexHistory {}
     svc.codex_schedule = hemoquota.net.CodexPollSchedule {}
     svc.claude_schedule = hemoquota.net.ClaudePollSchedule {}
     svc.last_codex_res = .None
@@ -583,6 +585,7 @@ pub fn AppService.refresh(
     }
     if marker != svc.codex_marker {
         svc.codex_marker = marker.clone()
+        svc.api_week = core.cycles.CodexHistory {}
         svc.codex_schedule = hemoquota.net.CodexPollSchedule {}
         svc.last_codex_res = .None
         svc.last_reset_res = .None
@@ -596,6 +599,9 @@ pub fn AppService.refresh(
         if allowed {
             let usage_res: hemoquota.net.CodexUsageResult = hemoquota.net.fetch_codex_usage(creds, p_mode, now_ms)
             svc.codex_schedule.record_result(now_ms, usage_res.status, usage_res.retry_after_ms, marker)
+            if usage_res.usage is .Some(u) {
+                observe_api_week(mut svc.api_week, u, now_ms)
+            }
             svc.last_codex_res = .Some(usage_res)
             let reset_res: hemoquota.net.CodexResetCreditsResult = hemoquota.net.fetch_codex_reset_credits(creds, p_mode)
             if reset_res.data.is_some() {
@@ -919,7 +925,7 @@ priv fn scan_codex_logs(mut svc: AppService, codex_home: str, now_ms: i64) -> (u
                 // Discovery emits one entry per source. Move its history directly
                 // across warm scans instead of cloning it twice and opening the file.
                 let prev = std.mem.take(mut svc.ledger.checkpoints[idx])
-                if !prev.needs_speed_index(journal_idx) && (try std.sys.Fs.stat(fpath)).ok() is .Some(st) && prev.unchanged(ingest.zstd_stream.is_codex_archive(fpath), st.len, st.modified.ns) {
+                if !prev.needs_reindex(journal_idx, now_ms) && (try std.sys.Fs.stat(fpath)).ok() is .Some(st) && prev.unchanged(ingest.zstd_stream.is_codex_archive(fpath), st.len, st.modified.ns) {
                     if speed_changes > 0 { prev.reconcile_speeds(journal_idx) }
                     scan_cached += 1
                     next_cps.push(move prev)
@@ -1157,6 +1163,8 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
     }
 
     let (pin_key, pin_account) = pin_scope(active_acct_hash, visible_checkpoints, codex_home, codex_plan_raw, now_ms)
+    let weekly_usd = calibrate_week(mut codex_7d_view, readings.week_ms, visible_checkpoints,
+        pin_account, codex_plan_raw, svc.api_week.limits.view_of())
 
     // 7. Multi-week Codex account C-point learning & trend points.
     let histories: Vec<core.cycles.CodexHistory> = Vec.with_capacity(visible_count)
@@ -1178,7 +1186,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
     }
 
     readings.scope = move pin_key
-    let api = app.state.ApiView { readings: move readings, ..app.state.ApiView {} }
+    let api = app.state.ApiView { readings: move readings, weekly_usd, ..app.state.ApiView {} }
     let all_estimates: Vec<app.state.AccountEstimateView> = []
     let est_take: u64 = if account_summaries.len() < 8u64 { account_summaries.len() } else { 8u64 }
     for ai in 0u64..est_take {
@@ -1191,6 +1199,14 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
             !est.weeks.is_empty() && est.weeks[0].active &&
             core.types.abs_diff_i64(est.weeks[0].end_ms, codex_7d_view.resets_at_ms) <= 10_000 {
             api.readings.group = .Some(ai)
+            // Keep the eligible live trend point in sync without feeding it to closed-week learning.
+            if weekly_usd.is_some() && est.weeks[0].estimate_c.is_some() {
+                est.weeks[0].estimate_c = codex_7d_view.est_full_c
+                est.weeks[0].full_usd = weekly_usd
+                if codex_7d_view.est_full_c is .Some(full) && est.average is .Some(mean) && mean > 0.0 {
+                    est.weeks[0].index = .Some(full * 100.0 / mean)
+                }
+            }
         }
         let pts_chrono: Vec<app.state.CycleTrendPoint> = []
         let nw: u64 = est.weeks.len()

@@ -1,0 +1,129 @@
+namespace app.service
+
+/// Observe actual API responses only. Repainting a cached response is not a measurement.
+priv fn observe_api_week(mut history: core.cycles.CodexHistory, usage: hemoquota.net.CodexUsagePayload, at: i64) {
+    for w in usage.windows {
+        if w.duration_ms != core.cycles.WEEK_MS { continue }
+        let .Some(reset) = w.resets_at_ms else { continue }
+        if !history.limits.is_empty() && (history.limits[0].plan != usage.plan ||
+            core.types.abs_diff_i64(history.limits[0].reset_ms, reset) > 10_000) {
+            history.limits = []
+        }
+        core.cycles.observe_week(mut history, "codex", 10_080, reset / 1000, w.used_pct, usage.plan, at)
+    }
+}
+
+@derive(Copy, Default)
+priv struct WeekReading {
+    at: i64 = 0
+    pct: f64 = 0.0
+    credits: f64 = 0.0
+    usd: f64 = 0.0
+}
+
+priv fn add_week_readings(
+    mut rows: Vec<WeekReading>, samples: [core.cycles.LimitSample],
+    reset: i64, plan: str, stamp: i64,
+) {
+    for s in samples {
+        if core.types.abs_diff_i64(s.reset_ms, reset) > 10_000 ||
+            core.account_estimate.normalize_plan(s.plan) != plan { continue }
+        if s.first_ms >= reset - core.cycles.WEEK_MS && s.first_ms <= stamp {
+            rows.push(WeekReading { at: s.first_ms, pct: s.first_pct, ..WeekReading {} })
+        }
+        if s.last_ms > s.first_ms && s.last_ms >= reset - core.cycles.WEEK_MS && s.last_ms <= stamp {
+            rows.push(WeekReading { at: s.last_ms, pct: s.pct, ..WeekReading {} })
+        }
+    }
+}
+
+/// Match usage to the first observation covering it. Replaying the priced buckets
+/// also picks up speed corrections and interleaved sessions after a restart.
+priv fn price_week_readings(
+    mut rows: Vec<WeekReading>, checkpoints: [ingest.checkpoint.FileCheckpoint],
+    active: Option<str>, start_ms: i64, business: bool,
+) -> bool {
+    for cp in checkpoints {
+        if cp.history.external || !checkpoint_matches_account(cp, active) { continue }
+        for b in cp.history.usage {
+            if b.timestamp_ms < start_ms || b.timestamp_ms > rows[rows.len() - 1].at { continue }
+            if !cp.history.account_scoped { return false }
+            let lo = 0u64
+            let hi = rows.len() - 1
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if rows[mid].at < b.timestamp_ms { lo = mid + 1 } else { hi = mid }
+            }
+            let .Some(c) = core.credits.model_credits(core.types.CycleModel {
+                model: b.model.clone(), speed: b.speed, business,
+                input: b.input, cached: b.cached, output: b.output, ..core.types.CycleModel {}
+            }) else { return false }
+            rows[lo].credits += c.used
+            rows[lo].usd += b.cost_usd
+        }
+    }
+    for i in 1..rows.len() {
+        rows[i].credits += rows[i - 1].credits
+        rows[i].usd += rows[i - 1].usd
+    }
+    true
+}
+
+/// Assume remaining percent is truncated: 88 -> 87 crosses 12% spent.
+/// Only the first advance to a new high can locate a boundary. Concurrent
+/// sessions may keep reporting the preceding level for several turns.
+priv fn calibrate_week(
+    mut w: app.state.CodexWindowView, stamp: i64, checkpoints: [ingest.checkpoint.FileCheckpoint],
+    account: str, raw_plan: str, api: [core.cycles.LimitSample],
+) -> Option<f64> {
+    if w.est_full_c.is_none() || w.approximate || account.is_empty() || raw_plan.is_empty() ||
+        w.used_pct != w.net_pct || w.used_pct != std.f64.round(w.used_pct) || w.used_pct >= 100.0 ||
+        stamp < w.start_ms || stamp >= w.resets_at_ms { return .None }
+    let plan = core.account_estimate.normalize_plan(raw_plan)
+    let active: Option<str> = .Some(account.clone())
+    let rows: Vec<WeekReading> = []
+    for cp in checkpoints {
+        if cp.history.external || !cp.history.account_scoped || cp.history.account_hash != active { continue }
+        add_week_readings(mut rows, cp.history.limits.view_of(), w.resets_at_ms, plan, stamp)
+    }
+    add_week_readings(mut rows, api, w.resets_at_ms, plan, stamp)
+    if rows.is_empty() { return .None }
+    rows.sort_by { a, b =>
+        if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal }
+    }
+    if rows[rows.len() - 1].pct != w.used_pct ||
+        !price_week_readings(mut rows, checkpoints, active, w.start_ms, core.types.is_business_plan(plan)) {
+        return .None
+    }
+
+    let level = rows[0]
+    let recent: Vec<f64> = []
+    let count = 0u64
+    let last_spend = 0.0
+    for i in 1..rows.len() {
+        let next = rows[i]
+        if next.pct <= level.pct { continue }
+        if level.pct >= 5.0 && next.pct == level.pct + 1.0 &&
+            next.pct == std.f64.round(next.pct) && next.at > level.at && next.credits > last_spend {
+            let estimate = next.credits * 100.0 / level.pct
+            if count < 5 { recent.push(estimate) } else { recent[count % 5] = estimate }
+            count += 1
+            last_spend = next.credits
+        }
+        level = next
+    }
+    if level.credits <= 0.0 || level.pct > w.used_pct + 5.0 { return .None }
+    // Before the first crossing, freeze the initial aligned ratio. A median
+    // limits the influence of a delayed reading or a single large request.
+    let full = level.credits * 100.0 / level.pct
+    if !recent.is_empty() {
+        recent.sort_by { a, b =>
+            if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+        }
+        full = core.account_estimate.percentile(recent.view_of(), 0.5)
+    }
+    if full < w.used_c { return .None }
+    w.est_full_c = .Some(full)
+    w.remaining_c = .Some(full - w.used_c)
+    if level.usd > 0.0 { .Some(full * level.usd / level.credits) } else { .None }
+}
