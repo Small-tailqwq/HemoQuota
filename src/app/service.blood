@@ -625,10 +625,8 @@ pub fn AppService.refresh(
             let usage_res: hemoquota.net.CodexUsageResult = hemoquota.net.fetch_codex_usage(creds, p_mode, now_ms)
             svc.codex_schedule.record_result(now_ms, usage_res.status, usage_res.retry_after_ms, marker)
             svc.last_codex_res = .Some(usage_res)
-            let reset_res: hemoquota.net.CodexResetCreditsResult = hemoquota.net.fetch_codex_reset_credits(creds, p_mode)
-            if reset_res.data.is_some() {
-                svc.last_reset_res = .Some(reset_res)
-            }
+            // Reuse the balance between polls, but hide it after a failed refresh.
+            svc.last_reset_res = .Some(hemoquota.net.fetch_codex_reset_credits(creds, p_mode))
         }
     }
 

@@ -423,6 +423,34 @@ test "account changes do not reuse a previous login's live quota during cooldown
     }
 }
 
+test "Codex reset credits: a failed poll must not publish the previous balance as current" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/fixture"), ("CODEX_HOME", "/fixture/codex")])?
+    provide {
+        std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Clock.Fixed,
+        Wham404FallbackHttp, hemoquota.ffi.StubSqliteRo, hemoquota.ffi.MacSys,
+    } {
+        std.sys.Fs.make_dir_all("/fixture/codex")?
+        std.sys.Fs.write("/fixture/codex/config.toml", std.bytes.of_str("cli_auth_credentials_store = 'file'"))?
+        std.sys.Fs.write("/fixture/codex/auth.json", std.bytes.of_str(r#"{"tokens":{"account_id":"a","access_token":"demo-a"}}"#))?
+        let svc = app.service.AppService.init_with_paths("/fixture/config.json", "/fixture/ledger.bin")
+        svc.config.claude_enabled = false
+        svc.config.antigravity_enabled = false
+        svc.config.skydive_enabled = false
+        let now = 1_766_490_000_000i64
+        let _ = svc.refresh(false, now)
+        svc.last_reset_res = .Some(CodexResetCreditsResult {
+            data: .Some(CodexResetCreditsPayload { available_count: 1, total_earned_count: 1, credits: [] }),
+            status: .Ok, http_status: 200, detail: "",
+        })
+        let cached = svc.refresh(false, now + 1000)
+        assert cached.codex_reset_credits.has_data && cached.codex_reset_credits.available_count == 1
+        // The mock returns valid usage and HTTP 500 for the separate credit endpoint.
+        let fresh = svc.refresh(true, now + 600_000)
+        assert fresh.codex_5h.active && svc.codex_schedule.last_success_ms == now + 600_000
+        assert !fresh.codex_reset_credits.has_data
+    }
+}
+
 test "macOS provider directories respect Finder home and custom CLI roots" {
     if !std.os.macos() { return }
     let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/Users/Example Name"), ("APPDATA", "/unused"), ("USERPROFILE", "/unused")])?
