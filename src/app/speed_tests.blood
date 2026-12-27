@@ -13,6 +13,38 @@ priv fn near(a: f64, b: f64) -> bool {
     a < b + 0.000001 && a > b - 0.000001
 }
 
+test "Codex offline: one local meter owns both windows, pricing and pulse" {
+    provide { std.sys.MemFs } {
+        let now = 1_800_000_000_000i64
+        let svc = AppService.init_with_paths("/config", "/ledger")
+        let a = ingest.checkpoint.FileCheckpoint {
+            live_plan: "business", live_5h_pct: .Some(30.0), live_5h_ts_ms: now - 2000,
+            live_5h_reset_ms: now + 60_000, live_7d_pct: .Some(60.0),
+            live_7d_ts_ms: now - 2000, live_7d_reset_ms: now + 120_000,
+        }
+        a.history.account_hash = .Some("alice")
+        a.history.account_scoped = true
+        core.cycles.add_history_usage(mut a.history, now - 2000, "gpt-6.3-astra", .Standard, 100_000, 0, 0, 0.8, false)
+        let b = ingest.checkpoint.FileCheckpoint {
+            live_plan: "pro100", live_7d_pct: .Some(15.0),
+            live_7d_ts_ms: now - 1000, live_7d_reset_ms: now + 120_000,
+        }
+        b.history.account_hash = .Some("bob")
+        b.history.account_scoped = true
+        core.cycles.add_history_usage(mut b.history, now - 1000, "gpt-6.3-astra", .Fast, 0, 100_000, 0, 0.04, false)
+        let snap = app.state.AppSnapshot {}
+        svc.ledger.checkpoints = [b, a]
+        fill_codex(mut svc, mut snap, "/home", now)
+        assert snap.codex_7d.used_pct == 15.0 && near(snap.codex_7d.used_c, 2.0)
+        assert !snap.codex_5h.active && snap.codex_plan_key == "pro100"
+        assert svc.api.cache_hit_24h == .Some(100.0) && svc.api.readings.scope.is_empty()
+        svc.pin_account = .Some("alice")
+        fill_codex(mut svc, mut snap, "/home", now)
+        assert snap.codex_5h.active && snap.codex_7d.used_pct == 60.0
+        assert near(snap.codex_7d.used_c, 20.0) && svc.api.cache_hit_24h == .Some(0.0)
+    }
+}
+
 test "Codex: late priority survives a restart and only reprices its own turn in a shared second" {
     provide { std.sys.MemFs } {
         let p = "/turns.jsonl"
