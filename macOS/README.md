@@ -28,7 +28,7 @@ Aim for at least five percentage points to reduce rounding error. ChatGPT, Skydi
 
 A late Fast tag can change the price of an earlier turn. For an open pin, HemoQuota checks the API-equivalent cost of work preceding the start. If it still matches, the app corrects that baseline too, so work before the start stays out of the interval. Locked estimates stay fixed.
 
-The start and any locked endpoint persist locally in `codex-pins.json` beside the ledger. The live endpoint is calculated in memory. An open measurement resumes after restart, including an open pin saved by the earlier Mac build. The file holds only an opaque profile key, observation/reset times, meter values, local totals and the enabled state. **Reset Cache** clears both windows. Demo pins are temporary.
+The start and any locked endpoint persist locally in `codex-pins.json` beside the ledger. The live endpoint is calculated in memory. An open measurement resumes after restart, including an open pin saved by the earlier Mac build. The file holds only an opaque profile key, observation/reset/usage times, meter values, local totals and the enabled state. **Reset Cache** clears both windows. Demo pins are temporary.
 
 ## Data and privacy
 

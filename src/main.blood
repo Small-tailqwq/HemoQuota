@@ -46,8 +46,8 @@ priv enum BgCmd {
 
 priv fn pin_times(book: core.pins.Book) -> BgCmd {
     .PinTimes(
-        if book.five.tracking() { book.five.start.observed_ms } else { 0 },
-        if book.week.tracking() { book.week.start.observed_ms } else { 0 },
+        if book.five.tracking() { book.five.start.cutoff() } else { 0 },
+        if book.week.tracking() { book.week.start.cutoff() } else { 0 },
     )
 }
 
