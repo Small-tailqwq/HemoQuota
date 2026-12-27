@@ -41,13 +41,15 @@ priv fn add_week_readings(
 /// also picks up speed corrections and interleaved sessions after a restart.
 priv fn price_week_readings(
     mut rows: Vec<WeekReading>, checkpoints: [ingest.checkpoint.FileCheckpoint],
-    active: Option<str>, start_ms: i64, business: bool,
+    active: Option<str>, start_ms: i64, end_ms: i64, business: bool,
 ) -> bool {
     for cp in checkpoints {
         if cp.history.external || !checkpoint_matches_account(cp, active) { continue }
         for b in cp.history.usage {
-            if b.timestamp_ms < start_ms || b.timestamp_ms > rows[rows.len() - 1].at { continue }
-            if !cp.history.account_scoped { return false }
+            // The displayed total includes spending after the last meter reading.
+            if b.timestamp_ms < start_ms || b.timestamp_ms >= end_ms { continue }
+            if !cp.history.account_scoped || cp.history.account_hash != active { return false }
+            if b.timestamp_ms > rows[rows.len() - 1].at { continue }
             let lo = 0u64
             let hi = rows.len() - 1
             while lo < hi {
@@ -69,7 +71,15 @@ priv fn price_week_readings(
     true
 }
 
-/// Assume remaining percent is truncated: 88 -> 87 crosses 12% spent.
+/// Sort a copy during validation so the five-sample ring stays in arrival order.
+priv fn weekly_median(move values: Vec<f64>) -> f64 {
+    values.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    core.account_estimate.percentile(values.view_of(), 0.5)
+}
+
+/// The 88 -> 87 crossing is twelve steps after 100 -> 99.
 /// Only the first advance to a new high can locate a boundary. Concurrent
 /// sessions may keep reporting the preceding level for several turns.
 priv fn calibrate_week(
@@ -92,7 +102,7 @@ priv fn calibrate_week(
         if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal }
     }
     if rows[rows.len() - 1].pct != w.used_pct ||
-        !price_week_readings(mut rows, checkpoints, active, w.start_ms, core.types.is_business_plan(plan)) {
+        !price_week_readings(mut rows, checkpoints, active, w.start_ms, w.resets_at_ms, core.types.is_business_plan(plan)) {
         return .None
     }
 
@@ -100,28 +110,44 @@ priv fn calibrate_week(
     let recent: Vec<f64> = []
     let count = 0u64
     let last_spend = 0.0
+    let offset = 0.0
+    let misses = 0u64
     for i in 1..rows.len() {
         let next = rows[i]
         if next.pct <= level.pct { continue }
-        if level.pct >= 5.0 && next.pct == level.pct + 1.0 &&
-            next.pct == std.f64.round(next.pct) && next.at > level.at && next.credits > last_spend {
-            let estimate = next.credits * 100.0 / level.pct
+        let advance = next.pct - level.pct
+        let integer_step = next.at > level.at && next.pct == std.f64.round(next.pct) &&
+            level.pct == std.f64.round(level.pct)
+        if integer_step && level.pct == 0.0 && next.pct == 1.0 {
+            // Only an observed crossing establishes the origin, never a first reading of 1%.
+            offset = next.credits
+            last_spend = offset
+        } else if integer_step && advance == 1.0 && level.pct >= 5.0 && next.credits > last_spend {
+            let estimate = (next.credits - offset) * 100.0 / level.pct
             if count < 5 { recent.push(estimate) } else { recent[count % 5] = estimate }
             count += 1
             last_spend = next.credits
+            misses = 0
+        } else if integer_step && advance > 1.0 && !recent.is_empty() {
+            // Skips can invalidate an old estimate but cannot locate a crossing.
+            // Allow half a point of reporting lag beyond the one-point meter interval.
+            let tolerance = 0.5
+            let implied = (next.credits - offset) * 100.0 / weekly_median(recent.clone())
+            if implied < next.pct - 1.0 - tolerance || implied > next.pct + tolerance {
+                misses += 1
+                if misses == 2 {
+                    recent = []
+                    count = 0
+                }
+            } else { misses = 0 }
         }
         level = next
     }
-    if level.credits <= 0.0 || level.pct > w.used_pct + 5.0 { return .None }
+    // After eviction, keep the original ratio until a fresh single step resets misses.
+    if misses == 2 || level.credits <= 0.0 || level.pct > w.used_pct + 5.0 { return .None }
     // Before the first crossing, freeze the initial aligned ratio. A median
     // limits the influence of a delayed reading or a single large request.
-    let full = level.credits * 100.0 / level.pct
-    if !recent.is_empty() {
-        recent.sort_by { a, b =>
-            if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
-        }
-        full = core.account_estimate.percentile(recent.view_of(), 0.5)
-    }
+    let full = if recent.is_empty() { level.credits * 100.0 / level.pct } else { weekly_median(move recent) }
     if full < w.used_c { return .None }
     w.est_full_c = .Some(full)
     w.remaining_c = .Some(full - w.used_c)
