@@ -2,20 +2,20 @@
 
 在 Windows 托盘或 macOS 菜单栏查看 Codex、Claude Code 和 Antigravity 的剩余额度、用量与重置时间。HemoQuota 是 QuotaCycles 的 Blood 原生重写版。Windows 默认使用 Win32 位图和 DirectWrite，macOS 使用 AppKit、Metal 和 CoreText。
 
-[macOS 15+ 使用与构建说明](macOS/README.md#中文快速上手) · 支持 Apple 芯片和 Intel 处理器。以下安装步骤适用于 Windows。
+[下载 Windows x64 版](https://github.com/Small-tailqwq/HemoQuota/releases/download/v2.2.0/HemoQuota-v2.2.0-win-x64.zip) · [下载 macOS 通用版](https://github.com/Small-tailqwq/HemoQuota/releases/download/v2.2.0/HemoQuota-v2.2.0-macOS-universal.zip) · [更新日志](CHANGELOG.md)
 
-[下载 Windows x64 版](https://github.com/Small-tailqwq/HemoQuota/releases/latest) · [旧版 QuotaCycles v1.2.0](https://github.com/Small-tailqwq/HemoQuota/releases/tag/v1.2.0) · [许可](LICENSE)
+macOS 版支持 macOS 15 及以上的 Apple 芯片和 Intel Mac，使用临时签名，未经 Apple 公证。请参阅 [Mac 使用与构建说明](macOS/README.md#中文快速上手)。
 
-> `main` 分支已加入 macOS 支持和双点估算，修复了 Fast 用量统计、缓存命中率和节省 C 点的显示，并降低了 Windows 托盘内存占用。已发布的 `v2.1.0` 不包含这些改动，可[从源码构建](#从源码构建)。
+[全部版本与校验文件](https://github.com/Small-tailqwq/HemoQuota/releases/latest) · [旧版 QuotaCycles v1.2.0](https://github.com/Small-tailqwq/HemoQuota/releases/tag/v1.2.0) · [许可](LICENSE)
 
-## 开始使用
+## Windows 快速上手
 
 1. 下载 Windows x64 压缩包，解压后运行 HemoQuota.exe。首次启动会扫描本机日志。
 2. 单击系统托盘的血滴图标打开主窗口。如果找不到，请展开任务栏隐藏图标。
 3. 右键可显示悬浮条、立即刷新或退出。主窗口的关闭按钮会将程序收回托盘。菜单语言跟随界面语言。
-4. 从源码构建的 Windows 版支持按住悬浮条任意位置拖动，单击可打开仪表盘。首次打开时主窗口居中，悬浮条位于右上角。
+4. 按住悬浮条任意位置可拖动，单击可打开仪表盘。首次打开时主窗口居中，悬浮条位于右上角。
 
-从旧版升级时请先退出 QuotaCycles。HemoQuota 使用独立的 `%APPDATA%\HemoQuota` 目录，保留旧版数据。直接运行 `HemoQuota.exe --view dashboard` 可在启动时打开主窗口。
+升级时请先从托盘退出旧版。HemoQuota 会沿用 `%APPDATA%\HemoQuota` 中的配置和账本，保留 QuotaCycles 的旧版数据。直接运行 `HemoQuota.exe --view dashboard` 可在启动时打开主窗口。
 
 <p align="center"><img src="assets/hud.png" width="320" alt="迷你悬浮条演示"></p>
 

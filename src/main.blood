@@ -159,7 +159,7 @@ priv fn parse_cli_args() -> CliOpts needs { std.sys.Env } {
 }
 
 priv fn print_usage(version_only: bool) -> u8 needs { std.sys.Stdio } {
-    let text = "HemoQuota 2.1.0\n"
+    let text = "HemoQuota 2.2.0\n"
     if !version_only {
         text.push("  --view dashboard|settings|hud     Select the startup window\n")
         text.push("  --lang en|zh                      Choose the interface language\n")

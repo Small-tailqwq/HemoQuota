@@ -1,10 +1,10 @@
 # HemoQuota for Mac
 
-This community port of [HemoQuota 2.1.0](https://github.com/Small-tailqwq/HemoQuota/tree/923ab28ca021a555a24e2d3f3c7399437ea2ec7e) runs on **macOS 15 or later** on Apple silicon and Intel Macs with Metal. The app is self-contained. The original Blood code still draws the dashboard, rings, charts and mini HUD and computes the estimates.
+[Download HemoQuota 2.2.0 for Mac](https://github.com/Small-tailqwq/HemoQuota/releases/download/v2.2.0/HemoQuota-v2.2.0-macOS-universal.zip). This community port runs on **macOS 15 or later** on Apple silicon and Intel Macs with Metal. The app is self-contained. The original Blood code still draws the dashboard, rings, charts and mini HUD and computes the estimates.
 
 ## Get started
 
-1. If you have the ZIP, double-click it to extract **HemoQuota.app**. You can move the app to Applications or open it where it is. The local build is ad-hoc signed and has not been notarized by Apple. A downloaded copy may be blocked by Gatekeeper. You can also build the app locally from this source.
+1. Double-click the ZIP to extract **HemoQuota.app**. You can move the app to Applications or open it where it is. The release is ad-hoc signed and has not been notarized by Apple. Gatekeeper may block the download. You can also build the app locally from this source.
 2. Double-click the app. The first launch starts a local log scan and opens the dashboard. The initial language follows the Mac's preferred language, with English as the fallback. Change it using **ZH** or **EN**.
 3. Click the blood drop in the menu bar to show or hide the dashboard. Closing the live window leaves the menu item running. Subsequent launches can start with the dashboard hidden. **Control-click** or **right-click** the drop for settings, refresh, Codex API USD, mini HUD, Keychain access and quit.
 4. Drag the drop on the left of the mini HUD to move it. Click the numbers to open the dashboard. Use **⌘,** for settings, **⌘R** to refresh, **⌘W** to close the dashboard and **⌘Q** to quit.
@@ -85,7 +85,7 @@ HemoQuota is distributed under the [MIT license](../LICENSE). The app includes t
 
 支持 macOS 15 及以上版本，通用应用同时支持 Apple 芯片和 Intel 芯片。解压后打开 **HemoQuota.app**。首次启动会扫描本机日志并打开仪表盘，之后可在菜单栏点按血滴图标。按住 Control 点按图标或右键点按，可打开设置、切换迷你悬浮条、启用钥匙串登录信息或退出。拖移悬浮条左侧的血滴可以调整位置。
 
-默认仅使用本机回环代理访问外部额度接口。如需允许直连，可在设置里选择「自动代理 / 直连」。钥匙串读取默认关闭，启用后 macOS 可能询问权限。配置和账本位于 `~/Library/Application Support/HemoQuota/`。本地构建使用临时签名，未经 Apple 公证。可在项目根目录运行 `./scripts/build-macos.sh` 自行构建。
+默认仅使用本机回环代理访问外部额度接口。如需允许直连，可在设置里选择「自动代理 / 直连」。钥匙串读取默认关闭，启用后 macOS 可能询问权限。配置和账本位于 `~/Library/Application Support/HemoQuota/`。发布包使用临时签名，未经 Apple 公证。可在项目根目录运行 `./scripts/build-macos.sh` 自行构建。
 
 
 **实时估算**　选择 7 天或 5 小时窗口，点按「标记起点」后仅在本机使用 Codex。剩余额度下降并记录到新的本机用量后，估算会从同一个起点自动更新。可随时点按「标记终点」锁定当前估算满额，剩余估算仍会跟随额度百分比变化。也可以一直保留起点。相差至少 5 个百分点可减小取整误差。「改用自动」会保留已锁定的标记，「清除」会移除当前窗口的标记。重启后可继续测量。更换账号或套餐、进入新周期时，对应标记失效。

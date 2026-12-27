@@ -153,7 +153,7 @@ def check(binary, root):
 
     session, archive, speed_db, sky_db, project, bridge, update = fixtures(home, int(time.time()))
     originals = {p: p.read_bytes() for p in (speed_db, sky_db, archive)}
-    assert run("--version") == "HemoQuota 2.1.0"
+    assert run("--version") == "HemoQuota 2.2.0"
     help_text = run("--help")
     assert "--demo" in help_text and "--view" in help_text
     assert run("--demo", "--dump-live-summary") == help_text
