@@ -524,14 +524,13 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     defer { if tray_ok { hemoquota.ffi.tray_shutdown() } }
     sync_tray(tray_ok, st)
 
-    // Show the dashboard on the first Mac launch and restore the HUD preference thereafter.
+    // The dashboard has platform-specific defaults. Keep the saved HUD preference.
     if tray_ok {
         if std.os.macos() {
             if !opts.view_explicit { st.dashboard_visible = st.snap.last_updated_ms == 0 }
             else if opts.view is .Hud { st.dashboard_visible = false }
         } else if !opts.view_explicit {
             st.dashboard_visible = false
-            st.hud_open = false
         }
     }
     update_tray_menu(st)

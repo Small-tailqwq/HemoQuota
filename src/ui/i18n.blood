@@ -293,6 +293,13 @@ priv fn set_language(mut s: UiState, lang: app.state.Lang) {
     s.bump_rev()
 }
 
+priv fn set_hud_open(mut s: UiState, visible: bool) {
+    s.hud_open = visible
+    s.snap.config.mini_hud_enabled = visible
+    s.config_dirty = !s.snap.is_demo
+    s.bump_rev()
+}
+
 /// Shared UI state transition handler used by both `main.blood` and headless `ui_tests.blood`.
 pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
     match msg {
@@ -318,10 +325,8 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
         .Pins(action) => { s.pin_action(action) }
         .ToggleUsd => { s.usd = !s.usd; s.bump_rev() }
         .ToggleHud => {
-            s.hud_open = !s.hud_open
-            s.snap.config.mini_hud_enabled = s.hud_open
-            s.config_dirty = !s.snap.is_demo
-            s.bump_rev()
+            let visible = !s.hud_open
+            set_hud_open(mut s, visible)
         }
         .OpenSettings => {
             s.page = .Settings
@@ -401,10 +406,7 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
                         cmds.quit()
                     }
                 }
-                .Hud => {
-                    s.hud_open = false
-                    s.snap.config.mini_hud_enabled = false
-                }
+                .Hud => { set_hud_open(mut s, false) }
             }
         }
         .Quit => {

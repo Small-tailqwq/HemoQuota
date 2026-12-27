@@ -172,6 +172,25 @@ test "dashboard interactions toggle settings, language, proxy mode, HUD, and ale
     assert s.cache_reset_notice
 }
 
+test "HUD: a native close persists and an unpriced weekly view shows only one percentage" {
+    let snap = app.state.demo_snapshot(.Zh)
+    snap.is_demo = false
+    snap.config.mini_hud_enabled = true
+    snap.codex_7d.remaining_c = .None
+    snap.codex_7d.est_full_c = .None
+    let s = UiState.from_snapshot(move snap, false)
+    assert s.hud_open
+    let w = ui.Scene.open<UiMsg>(128, HUD_WIDTH_PT, HUD_HEIGHT_PT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_hud_window)
+    let top = ui.key("hud_root").child("hud_top")
+    assert w.rect_of(top.child("v7")).is_some()
+    assert w.rect_of(top.child("vc")).is_none() && w.rect_of(top.child("sep1")).is_none()
+    let cmds = ui.Cmds.new<UiMsg>()
+    update_ui_state(mut s, .WindowClosed(.Hud), mut cmds)
+    assert s.config_dirty && !s.hud_open && !s.snap.config.mini_hud_enabled
+}
+
 test "floating mini HUD renders and focuses dashboard on click" {
     let s = UiState.from_snapshot(app.state.demo_snapshot(.Zh), false)
     s.dashboard_visible = false
