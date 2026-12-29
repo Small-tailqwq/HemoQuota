@@ -33,6 +33,24 @@ int32_t hq_codex_legacy_speeds(
     uint8_t *out_buf, size_t out_cap, uint64_t *out_len
 );
 
+// Desktop catalog host keys are chatgpt:<account>:<user>. Return only the
+// account component and the two activity timestamps, never titles or text.
+#define HQ_CHAT_ACTIVITY_SQL \
+    "SELECT substr(host_id,9,instr(substr(host_id,9),':')-1)," \
+    "CAST(round(source_created_at*1000) AS INTEGER)," \
+    "CAST(round(source_updated_at*1000) AS INTEGER) " \
+    "FROM local_thread_catalog WHERE source_kind='chatgpt' " \
+    "AND host_id GLOB 'chatgpt:?*:?*' AND length(host_id)<=256 " \
+    "AND typeof(source_created_at) IN ('real','integer') " \
+    "AND typeof(source_updated_at) IN ('real','integer') " \
+    "AND source_created_at>0 AND source_updated_at>=source_created_at " \
+    "ORDER BY source_updated_at DESC LIMIT 4096"
+
+int32_t hq_codex_chat_activity(
+    const uint8_t *db_path_ptr, size_t db_path_len,
+    uint8_t *out_buf, size_t out_cap, uint64_t *out_len
+);
+
 // Opens Skydive `primary.sqlite3` strictly read-only and returns DISTINCT `created`
 // timestamps >= since_ms (converted from unix seconds to epoch milliseconds).
 int32_t hq_skydive_read_timestamps(

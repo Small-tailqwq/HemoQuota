@@ -18,7 +18,7 @@ priv fn week_tick(mut cp: ingest.checkpoint.FileCheckpoint, pct: f64, delta: u64
     let at = cp.live_7d_ts_ms
     core.cycles.add_history_usage(mut cp.history, at, "gpt-6.3-astra", .Standard,
         0, 0, delta * 1000, delta.to_f64() / 25.0, true)
-    core.cycles.observe_week(mut cp.history, "codex", 10_080, WEEK_RESET / 1000, pct, "pro100", at)
+    core.cycles.observe_week(mut cp.history, "codex", 10_080, cp.live_7d_reset_ms / 1000, pct, "pro100", at)
 }
 
 /// A truncated remaining meter first shows 87% at the 12% boundary.
@@ -48,7 +48,7 @@ priv fn week_window(cp: ingest.checkpoint.FileCheckpoint, pct: f64) -> app.state
 }
 
 test "weekly calibration: integer crossings survive batched logs, repricing and ledger reload" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let svc = AppService.init_with_paths("/cfg", "/ledger")
         svc.pin_account = .Some("alice")
         for price in [10u64, 290u64, 355u64] {
@@ -120,7 +120,7 @@ test "weekly calibration: API readings stay scoped to the plan and reset" {
 }
 
 test "weekly calibration: 88 to 87 uses 12 percent once despite stale sessions and skipped levels" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let svc = AppService.init_with_paths("/cfg", "/ledger")
         let cp = week_fixture(290)
         cp.history.limits = []
@@ -178,7 +178,7 @@ test "weekly calibration: leave precise, shared, exhausted or ambiguous windows 
 }
 
 test "weekly calibration: consecutive skipped levels retire a stale sample and allow recalibration" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let svc = AppService.init_with_paths("/cfg", "/ledger")
         svc.pin_account = .Some("alice")
         let snap = app.state.AppSnapshot {}
@@ -232,7 +232,7 @@ test "weekly calibration: skipped levels use the same offset and detect underest
 }
 
 test "weekly calibration: unscoped spending anywhere in the week blocks both projections" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let svc = AppService.init_with_paths("/cfg", "/ledger")
         svc.pin_account = .Some("alice")
         let cp = week_fixture(10)
@@ -312,7 +312,7 @@ priv fn weekly_payload(pct: f64) -> hemoquota.net.CodexUsagePayload {
 }
 
 test "weekly calibration: API-only zero survives reopening with no new API reading" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let svc = AppService.init_with_paths("/cfg", "/cache/ledger.bin")
         let cp = empty_week()
         let before = cp.live_7d_ts_ms - 60_000
@@ -414,4 +414,365 @@ test "weekly calibration: late first usage before calibration keeps the ordinary
     let w = week_window(cp, 5.0)
     assert calibrate_week(mut w, cp.live_7d_ts_ms, [cp.clone()], "alice", "pro100", []).is_none()
     assert near(w.est_full_c ?? 0.0, 1000.0)
+}
+
+test "confirmed Codex-only observations isolate both ends of a mixed week and survive an early reset" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let svc = AppService.init_with_paths("/cfg", "/ledger")
+        let cp = empty_week()
+        svc.pin_account = .Some("alice")
+        week_tick(mut cp, 2.0, 1)
+        week_tick(mut cp, 3.0, 2)
+        let start = cp.live_7d_ts_ms
+        week_tick(mut cp, 4.0, 4)
+        for pct in 5u64..10 { week_tick(mut cp, pct.to_f64(), 12) }
+        svc.codex_only = [core.types.TimeInterval { start_ms: start, end_ms: cp.live_7d_ts_ms + 1 }]
+        week_tick(mut cp, 10.0, 2)
+        week_tick(mut cp, 11.0, 1)
+        let at = cp.live_7d_ts_ms
+        let snap = app.state.AppSnapshot {}
+        svc.ledger.checkpoints = [move cp]
+        fill_codex(mut svc, mut snap, "/home", at + 100)
+        assert snap.codex_7d.est_full_c == .Some(1200.0)
+        assert near(snap.codex_7d.used_c, 70.0)
+        assert near(snap.codex_7d.remaining_c ?? 0.0, 1080.0)
+        let .Some(fit) = svc.api.groups[0].weeks[0].shared else { assert false; return }
+        assert fit.confirmed && fit.points == 6
+        // A charge in the same second, but after the crossing, debits the balance only.
+        core.cycles.add_history_usage(mut svc.ledger.checkpoints[0].history, at + 26,
+            "gpt-6.3-astra", .Fast, 0, 0, 3000, 0.12, false)
+        fill_codex(mut svc, mut snap, "/home", at + 1000)
+        assert snap.codex_7d.est_full_c == .Some(1200.0)
+        assert near(snap.codex_7d.used_c, 76.0)
+        assert near(snap.codex_7d.remaining_c ?? 0.0, 1074.0)
+        let ui = hemoquota.ui.UiState.from_snapshot(snap.clone(), false)
+        assert near(hemoquota.ui.codex_amounts(ui, snap.codex_7d, true).left ?? 0.0, 1074.0)
+        let next = empty_week()
+        next.live_7d_reset_ms = at + 2000 + core.cycles.WEEK_MS
+        next.live_7d_ts_ms = at + 2000
+        week_tick(mut next, 0.0, 1)
+        svc.ledger.checkpoints.push(move next)
+        fill_codex(mut svc, mut snap, "/home", at + 9000)
+        assert snap.codex_7d.est_full_c.is_none()
+        let old = snap.codex_estimate.points[0]
+        assert !old.is_active && old.early_reset
+        assert old.estimate_c == .Some(1200.0)
+        assert old.exclude_reason == "记录不全" && snap.codex_estimate.valid_cycle_count == 0
+    }
+}
+
+test "weekly calibration: catalog timestamps are scoped by account and by meter time" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let svc = AppService.init_with_paths("/cfg", "/ledger")
+        let cp = empty_week()
+        week_tick(mut cp, 2.0, 1)
+        for pct in 3u64..9 { week_tick(mut cp, pct.to_f64(), 10) }
+        let at = cp.live_7d_ts_ms
+        svc.pin_account = .Some("alice")
+        svc.ledger.checkpoints = [move cp]
+        let snap = app.state.AppSnapshot {}
+        fill_codex(mut svc, mut snap, "/home", at + 1000)
+        let original = snap.codex_7d.est_full_c
+        assert original.is_some()
+        svc.chat_activity = [
+            core.cycles.ChatActivity { owner: "bob", created: at - 8000, updated: at - 4000 },
+            core.cycles.ChatActivity { owner: "alice", created: at - core.cycles.WEEK_MS, updated: at + 100 },
+        ]
+        fill_codex(mut svc, mut snap, "/home", at + 1000)
+        assert snap.codex_7d.est_full_c == original
+        svc.chat_activity[0].owner = "alice"
+        fill_codex(mut svc, mut snap, "/home", at + 1000)
+        // Every tick is exactly five seconds apart. Clock time alone explains
+        // every level, so the inferred allowance is not identifiable.
+        assert snap.codex_7d.used_c == 61.0 && snap.codex_7d.est_full_c.is_none()
+        assert snap.codex_7d.remaining_c.is_none()
+    }
+}
+
+priv fn offline_service() -> AppService needs { std.sys.Fs } {
+    let svc = AppService.init_with_paths("/cfg", "/ledger")
+    svc.info.local_codex = true
+    svc
+}
+
+test "offline replay: current owner and known model changes do not require a manual pin" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let svc = offline_service()
+        for (owner, point) in [("other", 63u64), ("newest", 454u64)] {
+            let cp = empty_week()
+            cp.history.account_hash = .Some(owner.clone())
+            if owner == "other" { cp.live_7d_ts_ms -= 100_000 }
+            for i in 0u64..9 {
+                cp.live_7d_ts_ms += i.to_i64() * 1000
+                week_tick(mut cp, i.to_f64() + 4.0, point)
+                if i % 2 == 0 { cp.history.usage[i].model = "gpt-6.2-astra" }
+            }
+            svc.ledger.checkpoints.push(move cp)
+        }
+        let snap = app.state.AppSnapshot {}
+        fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1000)
+        assert svc.api.readings.scope.is_empty() && svc.api.readings.group.is_none()
+        assert near(snap.codex_7d.est_full_c ?? 0.0, 45400.0)
+        assert snap.codex_estimates.len() == 2 && snap.codex_estimate.primary_model == "mixed"
+        assert near(snap.codex_estimates[1].points[0].estimate_c ?? 0.0, 6300.0)
+        assert snap.codex_estimate.valid_cycle_count == 0
+    }
+}
+
+test "offline replay: a confirmed interval across reset checks account ownership in each week" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let svc = offline_service()
+        let cut = WEEK_RESET - core.cycles.WEEK_MS
+        let old = empty_week()
+        old.live_7d_reset_ms = cut + core.types.DAY_MS
+        old.live_7d_ts_ms = cut - 100000
+        let new = empty_week()
+        new.live_7d_ts_ms = cut
+        for i in 0u64..10 {
+            week_tick(mut old, i.to_f64(), 45)
+            week_tick(mut new, i.to_f64(), 70)
+        }
+        svc.ledger.checkpoints = [move old, move new]
+        svc.codex_only = [core.types.TimeInterval { start_ms: cut - 120000, end_ms: cut + 120000 }]
+        let snap = app.state.AppSnapshot {}
+        fill_codex(mut svc, mut snap, "/home", cut + 180000)
+        assert near(snap.codex_7d.est_full_c ?? 0.0, 7000.0)
+        assert near(snap.codex_estimate.points[0].estimate_c ?? 0.0, 4500.0)
+        let other = ingest.checkpoint.FileCheckpoint {}
+        other.history.account_hash = .Some("other")
+        other.history.account_scoped = true
+        core.cycles.add_history_usage(mut other.history, cut - 1000, "gpt-6.3-astra", .Standard, 0, 0, 3000, 0.12, true)
+        svc.ledger.checkpoints.push(move other)
+        fill_codex(mut svc, mut snap, "/home", cut + 180000)
+        assert near(snap.codex_7d.est_full_c ?? 0.0, 7000.0)
+        assert snap.codex_estimate.points[0].estimate_c.is_none()
+    }
+}
+
+test "offline replay: a delayed previous week cannot replace an active week in the same or a parallel log" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for advance in [0i64, 2 * core.types.DAY_MS] {
+            for together in [true, false] {
+                let svc = offline_service()
+                let cut = WEEK_RESET - core.cycles.WEEK_MS
+                let old = empty_week()
+                old.live_7d_reset_ms = cut + advance
+                old.live_7d_ts_ms = cut - 60_000
+                old.live_plan = "plus"
+                week_tick(mut old, 40.0, 600)
+                let cp = empty_week()
+                cp.live_7d_ts_ms = cut
+                if !together {
+                    old.live_5h_pct = .Some(70.0)
+                    old.live_5h_ts_ms = cut + 85000
+                    old.live_5h_reset_ms = cut + 100000
+                    cp.live_5h_pct = .Some(5.0)
+                    cp.live_5h_ts_ms = cut + 60000
+                    cp.live_5h_reset_ms = cut + 400000
+                }
+                for i in 0u64..9 {
+                    if i % 3 == 1 { cp.live_7d_ts_ms += 8000 }
+                    week_tick(mut cp, i.to_f64(), if i == 0 { 0u64 } else { 120u64 })
+                }
+                if together {
+                    for s in cp.history.limits { old.history.limits.push(s.clone()) }
+                    for u in cp.history.usage { old.history.usage.push(u.clone()) }
+                } else { svc.ledger.checkpoints.push(move cp) }
+                old.live_7d_ts_ms = cut + 80_000
+                week_tick(mut old, 40.0, 0)
+                svc.ledger.checkpoints.push(move old)
+                let snap = app.state.AppSnapshot {}
+                fill_codex(mut svc, mut snap, "/home", cut + 90_000)
+                assert snap.codex_plan_key == "pro100"
+                if !together { assert snap.codex_5h.used_pct == 5.0 }
+                assert snap.codex_7d.active && snap.codex_7d.resets_at_ms == WEEK_RESET
+                assert snap.codex_7d.used_pct == 8.0 && snap.codex_7d.used_c == 960.0
+                assert near(snap.codex_7d.est_full_c ?? 0.0, 12000.0)
+                // This second account's reading is newer than the actual
+                // current one but older than the superseded report.
+                let other = empty_week()
+                other.history.account_hash = .Some("bob")
+                other.live_7d_ts_ms = cut + 70000
+                week_tick(mut other, 9.0, 18)
+                svc.ledger.checkpoints.push(move other)
+                fill_codex(mut svc, mut snap, "/home", cut + 90000)
+                assert snap.codex_7d.used_pct == 9.0 && snap.codex_7d.used_c == 18.0
+            }
+        }
+    }
+}
+
+test "offline replay: an in-window fractional reading uses the direct ratio, not the legacy median" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let svc = offline_service()
+        let cp = empty_week()
+        week_tick(mut cp, 0.1, 0)
+        for i in 1u64..11 { week_tick(mut cp, i.to_f64(), 10) }
+        svc.ledger.checkpoints = [move cp]
+        let snap = app.state.AppSnapshot {}
+        fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+        assert snap.codex_7d.est_full_c == .Some(1000.0)
+        assert snap.codex_7d.remaining_c == .Some(900.0)
+    }
+}
+
+test "offline replay: a parallel repeat cannot replace the fitted capacity with a cumulative ratio" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let svc = offline_service()
+        let cp = empty_week()
+        for i in 0u64..11 {
+            cp.live_7d_ts_ms += i.to_i64() * 1000
+            week_tick(mut cp, i.to_f64() + 5.0, 80)
+        }
+        let late = empty_week()
+        week_tick(mut late, 3.0, 0)
+        week_tick(mut late, 5.0, 0)
+        let high_time = cp.live_7d_ts_ms
+        svc.ledger.checkpoints = [move cp, move late]
+        let snap = app.state.AppSnapshot {}
+        fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+        assert near(snap.codex_7d.est_full_c ?? 0.0, 8000.0)
+        let before = snap.codex_7d.remaining_c ?? 0.0
+        svc.ledger.checkpoints[1].live_7d_ts_ms = high_time
+        week_tick(mut svc.ledger.checkpoints[1], 5.0, 0)
+        fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+        assert snap.codex_7d.used_pct == 5.0
+        assert near(snap.codex_7d.est_full_c ?? 0.0, 8000.0)
+        assert near(snap.codex_7d.remaining_c ?? 0.0, before)
+        week_tick(mut svc.ledger.checkpoints[1], 3.0, 3)
+        fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+        assert snap.codex_7d.used_pct == 3.0
+        assert near(snap.codex_7d.est_full_c ?? 0.0, 8000.0)
+        assert near(snap.codex_7d.remaining_c ?? 0.0, before - 3.0)
+        assert snap.codex_estimate.points[0].exclude_reason == "记录不全"
+    }
+}
+
+test "offline replay: an early zero cannot suppress an in-window estimate or enable a regular clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for regular in [true, false] {
+            let svc = offline_service()
+            let cp = empty_week()
+            let cut = WEEK_RESET - core.cycles.WEEK_MS
+            cp.live_7d_ts_ms = cut - 5001
+            week_tick(mut cp, 0.0, 0)
+            week_tick(mut cp, 0.0, 0)
+            for i in 1u64..13 {
+                if !regular && i % 3 == 0 { cp.live_7d_ts_ms += 20000 }
+                week_tick(mut cp, i.to_f64(), 125)
+            }
+            svc.ledger.checkpoints = [move cp]
+            let snap = app.state.AppSnapshot {}
+            fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+            let .Some(fit) = svc.api.groups[0].weeks[0].shared else { assert false; return }
+            assert fit.points == 12
+            if regular { assert snap.codex_7d.est_full_c.is_none() }
+            else { assert near(snap.codex_7d.est_full_c ?? 0.0, 12500.0) }
+            assert snap.codex_estimate.points[0].exclude_reason == "记录不全"
+        }
+    }
+}
+
+test "offline replay: an exhausted meter closes at zero without learning the local subtotal" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for sufficient in [true, false] {
+            let svc = offline_service()
+            let cp = empty_week()
+            cp.live_7d_ts_ms = WEEK_RESET - core.cycles.WEEK_MS
+            week_tick(mut cp, 0.0, 0)
+            // Every point costs 120 C, including a continuous debit of 1 C/sec.
+            let count = if sufficient { 99u64 } else { 5u64 }
+            for i in 1u64..count + 1 {
+                let gap = if i % 3 == 0 { 70u64 } else { 10u64 }
+                cp.live_7d_ts_ms += (gap.to_i64() - 5) * 1000
+                week_tick(mut cp, i.to_f64(), 120 - gap)
+            }
+            week_tick(mut cp, 100.0, 5)
+            week_tick(mut cp, 100.0, 2)
+            svc.ledger.checkpoints = [move cp]
+            let snap = app.state.AppSnapshot {}
+            fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+            let win = snap.codex_7d.clone()
+            assert win.remaining_c == .Some(0.0) && win.used_c < 12000.0
+            if sufficient { assert near(win.est_full_c ?? 0.0, 12000.0) }
+            else { assert win.est_full_c.is_none() }
+            let lagging = empty_week()
+            lagging.live_7d_ts_ms = WEEK_RESET - 100_000
+            for stale in [99.0f64, 99.5, 3.0] {
+                week_tick(mut lagging, stale, 0)
+                svc.ledger.checkpoints = [svc.ledger.checkpoints[0].clone(), lagging.clone()]
+                fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+                assert snap.codex_7d.used_pct == stale && snap.codex_7d.remaining_c == .Some(0.0)
+                assert snap.codex_7d.est_full_c == win.est_full_c
+            }
+            fill_codex(mut svc, mut snap, "/home", WEEK_RESET + 1)
+            let past = snap.codex_estimates[0]
+            if sufficient {
+                assert past.valid_cycle_count == 1 && near(past.points[0].estimate_c ?? 0.0, 12000.0)
+            } else {
+                assert past.valid_cycle_count == 0 && past.points[0].estimate_c.is_none()
+            }
+        }
+    }
+}
+
+test "offline replay: a midweek price change uses the new slope even above the new capacity" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let svc = offline_service()
+        let cp = empty_week()
+        cp.live_7d_ts_ms = WEEK_RESET - core.cycles.WEEK_MS
+        week_tick(mut cp, 0.0, 0)
+        for i in 1u64..99 {
+            cp.live_7d_ts_ms += if i % 3 == 1 { 60_000i64 } else { 0i64 }
+            week_tick(mut cp, i.to_f64(), if i <= 37 { 210u64 } else { 160u64 })
+        }
+        svc.ledger.checkpoints = [move cp]
+        let snap = app.state.AppSnapshot {}
+        fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+        assert snap.codex_7d.used_c > 16000.0 && near(snap.codex_7d.est_full_c ?? 0.0, 16000.0)
+        assert (snap.codex_7d.remaining_c ?? 0.0) > 0.0
+        let diag = format_local_summary(snap, svc.api)
+        assert diag.starts_with("codex files=") && !diag.contains(" | claude") && !diag.contains(" | ag")
+        assert diag.contains("segment_from_pct=")
+        let early = core.types.TimeInterval {
+            start_ms: svc.ledger.checkpoints[0].history.limits[10].first_ms,
+            end_ms: svc.ledger.checkpoints[0].history.limits[26].first_ms + 1,
+        }
+        let recent = core.types.TimeInterval {
+            start_ms: svc.ledger.checkpoints[0].history.limits[50].first_ms,
+            end_ms: svc.ledger.checkpoints[0].history.limits[60].first_ms + 1,
+        }
+        svc.codex_only = [early]
+        fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+        assert snap.codex_7d.est_full_c.is_none()
+        svc.codex_only = [early, recent]
+        fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+        let .Some(cal) = svc.api.groups[0].weeks[0].shared else { assert false; return }
+        assert cal.confirmed && cal.points == 10 && cal.segment_from > 0
+        assert near(snap.codex_7d.est_full_c ?? 0.0, 16000.0)
+        assert near(snap.codex_7d.remaining_c ?? -1.0, 480.0)
+        week_tick(mut svc.ledger.checkpoints[0], 100.0, 300)
+        fill_codex(mut svc, mut snap, "/home", WEEK_RESET - 1)
+        assert snap.codex_7d.remaining_c == .Some(0.0) && near(snap.codex_7d.est_full_c ?? 0.0, 16000.0)
+        fill_codex(mut svc, mut snap, "/home", WEEK_RESET + 1)
+        let past = snap.codex_estimates[0]
+        assert past.valid_cycle_count == 0 && past.points[0].exclude_reason == "分段估算"
+        assert near(past.points[0].estimate_c ?? 0.0, 16000.0)
+    }
+}
+
+priv layer DateClock(offset: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { offset }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "cycle dates follow the host timezone at the instant of the reset" {
+    let utc = ingest.codex_scanner.parse_rfc3339_ms("2024-03-01T01:00:00Z") ?? 0
+    provide { DateClock(-7 * 3600) } { assert format_short_date(utc) == "02/29" }
+    provide { DateClock(5 * 3600 + 45 * 60) } {
+        assert format_short_date(utc) == "03/01"
+        assert format_short_date(utc + 18 * 3600000) == "03/02"
+    }
 }

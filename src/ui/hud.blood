@@ -8,11 +8,7 @@ pub const HUD_HEIGHT_PT: f32 = 42.0
 pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
     let lang = s.snap.config.lang
     let vw = v.width()
-    let has_5h = s.snap.codex_5h.active && (
-        !(s.snap.codex_plan_key == "pro100" || s.snap.codex_plan_key == "pro200" || s.snap.codex_plan_key == "pro500" || s.snap.codex_plan_key == "prolite")
-        || s.snap.codex_5h.used_pct > 0.0
-        || s.snap.codex_5h.remaining_ms > 0i64
-    )
+    let has_5h = has_codex_5h_window(s)
     let rem_5h = remaining_pct_f64(s.snap.codex_5h.used_pct)
     let rem_7d = remaining_pct_f64(s.snap.codex_7d.used_pct)
     let primary_rem = if has_5h { rem_5h } else { rem_7d }
@@ -29,7 +25,7 @@ pub fn draw_hud_window(s: UiState, mut v: ui.View<UiMsg>) {
 
     let amounts = codex_amounts(s, s.snap.codex_7d, true)
     let rem_7d_c_str = match amounts.left {
-        .Some(rc) => if amounts.pinned || amounts.reference.is_some() { "≈${codex_short(rc, s.usd, lang)}" } else { codex_short(rc, s.usd, lang) }
+        .Some(rc) => "${estimate_mark(amounts, s.snap.codex_7d, s.usd)}${codex_short(rc, s.usd, lang)}"
         .None => fmt_pct_int(rem_7d)
     }
     let reset_str = if has_5h {

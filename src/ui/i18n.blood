@@ -208,6 +208,7 @@ priv fn label_cycle_reason(lang: app.state.Lang, reason: str) -> str {
         "记录不全" => t(lang, "记录不全", "Incomplete")
         "费率不全" => t(lang, "费率不全", "Missing rates")
         "混合模型" => t(lang, "混合模型", "Mixed models")
+        "分段估算" => t(lang, "分段估算", "Segmented")
         "消耗不足" => t(lang, "消耗不足", "Low usage")
         "不可外推" => t(lang, "不可外推", "No estimate")
         "进行中" | "Active" => t(lang, "进行中", "Active")

@@ -43,6 +43,12 @@ pub shareable extern service WinSqliteSys {
         mut out_len: u64,
     ) -> i32 = "hq_codex_legacy_speeds"
 
+    priv fn chat_activity(
+        db_path: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "hq_codex_chat_activity"
+
     priv fn read_skydive_timestamps(
         db_path: [u8],
         since_ms: i64,
@@ -56,6 +62,7 @@ pub shareable service SqliteRo {
     fn poll_speed_tags(db_path: str, after_id: i64, max_rows: u32) -> SpeedTagBatch
     fn read_skydive_timestamps(db_path: str, since_ms: i64) -> SkydiveTimestamps
     fn legacy_speeds(db_path: str) -> Option<str>
+    fn chat_activity(db_path: str) -> Option<str>
 }
 
 priv fn parse_speed_tsv(text: str) -> Vec<SpeedTagRow> {
@@ -81,6 +88,17 @@ priv fn parse_speed_tsv(text: str) -> Vec<SpeedTagRow> {
 }
 
 pub layer WinSqliteRo: SqliteRo needs { WinSqliteSys } {
+    fn chat_activity(db_path: str) -> Option<str> {
+        provide { std.mem.Arena } {
+            let cap = 4096u64 * 320u64
+            let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+            let len = 0u64
+            let rc = WinSqliteSys.chat_activity(db_path, mut buf, mut len)
+            if rc != HQ_SQLITE_OK || len > cap { return .None }
+            (try std.text.from_utf8_slice(buf[0..len])).ok()
+        }
+    }
+
     fn legacy_speeds(db_path: str) -> Option<str> {
         provide { std.mem.Arena } {
             let cap = 4_194_304u64
@@ -159,6 +177,11 @@ pub layer WinSqliteRo: SqliteRo needs { WinSqliteSys } {
 
 /// Headless no-op stub for pure unit tests without `winsqlite3.dll`.
 pub layer StubSqliteRo: SqliteRo {
+    fn chat_activity(db_path: str) -> Option<str> {
+        let _ = db_path
+        .None
+    }
+
     fn legacy_speeds(db_path: str) -> Option<str> {
         let _ = db_path
         .None

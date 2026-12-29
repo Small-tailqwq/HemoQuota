@@ -28,13 +28,33 @@ priv struct CheckpointV4 {
     live_plan: str = ""
 }
 
-priv fn decode_v4(bytes: [u8], move reader: bind.Reader) -> Option<PersistedLedger> {
+@derive(Default, bind.Pack)
+priv struct CheckpointV5 {
+    base: CheckpointV4 = CheckpointV4 {}
+    speed_runs: Vec<ingest.checkpoint.SpeedRun> = []
+    legacy_untracked: bool = false
+}
+
+priv fn decode_previous(bytes: [u8], move reader: bind.Reader) -> Option<PersistedLedger> {
     try {
         let stamp: i64 = bind.Pack.unpack(bytes, mut reader)?
-        let old: Vec<CheckpointV4> = bind.Pack.unpack(bytes, mut reader)?
+        let old: Vec<CheckpointV5> = []
+        if bytes[4] == 4u8 {
+            let v4: Vec<CheckpointV4> = bind.Pack.unpack(bytes, mut reader)?
+            for c in move v4 {
+                let legacy_untracked = !c.history.usage.is_empty()
+                old.push(CheckpointV5 { base: move c, speed_runs: [], legacy_untracked })
+            }
+        } else { old = bind.Pack.unpack(bytes, mut reader)? }
         let checkpoints: Vec<ingest.checkpoint.FileCheckpoint> = Vec.with_capacity(old.len())
-        for c in move old {
-            let legacy_untracked = !c.history.usage.is_empty()
+        for entry in move old {
+            let c = move entry.base
+            // Rebuild the visible history once from source, retaining the
+            // previous buckets for speed recovery and unavailable files.
+            if c.last_valid_ts_ms >= stamp - core.account_estimate.HORIZON_MS && !c.history.external {
+                c.file_size = 0
+                c.parsed_offset = 0
+            }
             checkpoints.push(ingest.checkpoint.FileCheckpoint {
                 source_id: c.source_id,
                 file_path: c.file_path,
@@ -58,8 +78,8 @@ priv fn decode_v4(bytes: [u8], move reader: bind.Reader) -> Option<PersistedLedg
                 live_7d_reset_ms: c.live_7d_reset_ms,
                 live_7d_ts_ms: c.live_7d_ts_ms,
                 live_plan: c.live_plan,
-                speed_runs: [],
-                legacy_untracked,
+                speed_runs: entry.speed_runs,
+                legacy_untracked: entry.legacy_untracked,
             })
         }
         let ledger = PersistedLedger {
@@ -81,7 +101,7 @@ priv fn decode_v4(bytes: [u8], move reader: bind.Reader) -> Option<PersistedLedg
             cached_codex_7d_reset_ms: bind.Pack.unpack(bytes, mut reader)?,
             cached_codex_captured_ms: bind.Pack.unpack(bytes, mut reader)?,
             last_snapshot: bind.Pack.unpack(bytes, mut reader)?,
-            legacy_speed_stamp: 0,
+            legacy_speed_stamp: if bytes[4] == 4u8 { 0i64 } else { bind.Pack.unpack(bytes, mut reader)? },
         }
         bind.finished(bytes, reader)?
         .Some(ledger)

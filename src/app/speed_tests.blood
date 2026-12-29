@@ -14,7 +14,7 @@ priv fn near(a: f64, b: f64) -> bool {
 }
 
 test "Codex offline: one local meter owns both windows, pricing and pulse" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let now = 1_800_000_000_000i64
         let svc = AppService.init_with_paths("/config", "/ledger")
         let a = ingest.checkpoint.FileCheckpoint {

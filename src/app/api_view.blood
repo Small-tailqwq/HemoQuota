@@ -1,8 +1,9 @@
 namespace app.state
 
 /// Parallel to the displayed cycle points, outside the packed ledger.
-@derive(Copy, Default)
+@derive(Default)
 pub struct ApiWeek {
+    pub shared: Option<core.cycles.SharedFit> = .None
     pub used: f64 = 0.0
     pub full: Option<f64> = .None
     pub index: Option<f64> = .None
@@ -57,7 +58,7 @@ pub fn api_history(weeks: [core.account_estimate.EstimatedWeek], take_n: u64) ->
         let idx: Option<f64> = if w.full_usd is .Some(full) && out.mean is .Some(avg) && avg > 0.0 {
             .Some(full * 100.0 / avg)
         } else { .None }
-        out.weeks.push(ApiWeek { used: w.used_usd, full: w.full_usd, index: idx })
+        out.weeks.push(ApiWeek { shared: w.shared, used: w.used_usd, full: w.full_usd, index: idx })
     }
     out
 }

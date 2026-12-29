@@ -62,8 +62,13 @@ pub fn codex_amounts(s: UiState, win: app.state.CodexWindowView, weekly: bool) -
             a.reference = .Some(idx)
         }
     }
-    if a.full is .Some(x) { a.left = .Some(std.num.max<f64>(0.0, x - a.used)) }
+    if a.left.is_none() && a.full is .Some(x) { a.left = .Some(std.num.max<f64>(0.0, x - a.used)) }
     a
+}
+
+priv fn estimate_mark(a: CodexAmounts, win: app.state.CodexWindowView, usd: bool) -> str {
+    if a.left.is_none() { return "" }
+    if a.reference.is_some() || a.pinned || win.approximate || (!usd && win.unknown_speed) { "≈" } else { "" }
 }
 
 pub fn codex_amount(x: f64, usd: bool) -> str {

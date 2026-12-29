@@ -167,6 +167,15 @@ priv fn infer_model_from_obj(obj: std.json.Cursor) -> str {
     opt_str_lenient(obj, "default_model").trim()
 }
 
+priv fn superseded_week(h: core.cycles.CodexHistory, reset: i64, at: i64) -> bool {
+    for s in h.limits {
+        if s.reset_ms > reset + core.cycles.RESET_DRIFT_MS && s.reset_ms - core.cycles.WEEK_MS <= at {
+            return true
+        }
+    }
+    false
+}
+
 /// Observe Codex `rate_limits` (`primary` and `secondary`) from a payload object.
 priv fn observe_rate_limits(
     mut cp: ingest.checkpoint.FileCheckpoint,
@@ -191,7 +200,7 @@ priv fn observe_rate_limits(
 
         if mins == 10_080 && reset_sec > 0 {
             if record_history {
-                core.cycles.observe_week(mut cp.history, limit_id, mins, reset_sec, pct, plan, observed_at_ms)
+                observe_log_week(mut cp.history, reset_sec, pct, plan, observed_at_ms)
             }
             if observed_at_ms >= cp.live_7d_ts_ms {
                 cp.live_7d_pct = .Some(pct)
@@ -199,6 +208,15 @@ priv fn observe_rate_limits(
                 cp.live_7d_ts_ms = observed_at_ms
             }
         } else if mins == 300 && reset_sec > 0 {
+            // If both windows have already been superseded, a late pair
+            // cannot make this account the most recently active one.
+            if cp.live_5h_reset_ms > reset_sec * 1000 + 10_000 &&
+                cp.live_5h_reset_ms - core.types.FIVE_HOURS_MS <= observed_at_ms &&
+                opt_obj_lenient(rl, keys[1 - ki]) is .Some(other) &&
+                opt_i64_or_f64(other, "window_minutes") == .Some(10_080) {
+                let old = (opt_i64_or_f64(other, "resets_at") ?? 0) * 1000
+                if old > 0 && superseded_week(cp.history, old, observed_at_ms) { continue }
+            }
             if observed_at_ms >= cp.live_5h_ts_ms {
                 cp.live_5h_pct = .Some(pct)
                 cp.live_5h_reset_ms = reset_sec * 1000
@@ -206,6 +224,21 @@ priv fn observe_rate_limits(
             }
         }
     }
+}
+
+/// A thread setting can precede task_started or follow turn_context. Only
+/// use it prospectively for the current turn on this exact thread and model.
+/// A conflicting journal entry stays Unknown and can still be resolved later.
+priv fn recorded_speed(
+    cp: ingest.checkpoint.FileCheckpoint, idx: ingest.speed_journal.SpeedJournalIndex,
+    thread: str, turn: str, model: str, at: i64,
+) -> (core.types.CodexSpeed, bool) {
+    if cp.applied_ms > 0 && cp.applied_ms <= at && thread == cp.accounting.session_id &&
+        turn == cp.speed_turn && model == cp.applied_model && cp.applied_speed != .Unknown {
+        if idx.observed(thread, turn) is .Some(speed) { return (speed, false) }
+        return (cp.applied_speed, true)
+    }
+    (idx.lookup(thread, turn), false)
 }
 
 /// A notification can precede the matching structured request. Accept the
@@ -233,6 +266,7 @@ priv fn resolve_detail_speed(
         let speed = core.types.parse_codex_speed(opt_str_lenient(payload, "service_tier"))
         if speed != .Unknown || (cp.speed_runs[i].thread_id.is_empty() && cp.history.usage[pos].speed != .Unknown) {
             if speed != .Unknown { cp.history.usage[pos].speed = speed }
+            cp.set_inferred(pos, false)
             let _ = (try cp.speed_runs.remove(i)).ok()
         } else {
             let turn = opt_str_lenient(payload, "turn_id")
@@ -241,7 +275,10 @@ priv fn resolve_detail_speed(
             cp.speed_runs[i].turn_id = turn
             if !thread.is_empty() { cp.speed_runs[i].thread_id = thread }
             cp.speed_runs[i].pending = .None
-            cp.history.usage[pos].speed = idx.lookup(cp.speed_runs[i].thread_id, cp.speed_runs[i].turn_id)
+            let (speed, inferred) = recorded_speed(cp, idx, cp.speed_runs[i].thread_id, cp.speed_runs[i].turn_id,
+                cp.history.usage[pos].model, cp.history.usage[pos].timestamp_ms)
+            cp.history.usage[pos].speed = speed
+            cp.set_inferred(pos, inferred)
         }
         return
     }
@@ -345,6 +382,17 @@ pub fn scan_codex_line(
     }
 
     let p_type: str = opt_str_lenient(payload, "type")
+    if obj_type == "event_msg" && p_type == "thread_settings_applied" {
+        let thread = opt_str_lenient(payload, "thread_id")
+        if thread.is_empty() || thread != cp.accounting.session_id { return false }
+        cp.applied_ms = parsed_ts ?? 0
+        cp.applied_speed = .Unknown
+        if opt_obj_lenient(payload, "thread_settings") is .Some(settings) {
+            cp.applied_model = infer_model_from_obj(settings)
+            cp.applied_speed = core.types.parse_codex_speed(opt_str_lenient(settings, "service_tier"))
+        }
+        return false
+    }
     if obj_type == "event_msg" && p_type == "task_started" {
         let turn_id: str = opt_str_lenient(payload, "turn_id")
         let started_sec: Option<i64> = opt_i64_or_f64(payload, "started_at")
@@ -490,7 +538,12 @@ pub fn scan_codex_line(
         })
     } else { .None }
     let from_journal = speed == .Unknown && !turn.is_empty() && !thread.is_empty()
-    if from_journal { speed = journal_idx.lookup(thread, turn) }
+    let inferred = false
+    if from_journal {
+        let (tier, from_settings) = recorded_speed(cp, journal_idx, thread, turn, model, observed_at_ms)
+        speed = tier
+        inferred = from_settings
+    }
     let track = from_journal || pending.is_some()
 
     // Split raw input into non-cached input and cached input; output already includes reasoning.
@@ -524,6 +577,7 @@ pub fn scan_codex_line(
         cost_usd,
         extend || (!tail_tracked && !track),
     )
+    if inferred { cp.set_inferred(cp.history.usage.len() - 1, true) }
     if extend {
         cp.speed_runs[n - 1].end = cp.history.usage.len()
     } else if track {

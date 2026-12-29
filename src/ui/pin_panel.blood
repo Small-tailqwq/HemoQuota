@@ -149,7 +149,9 @@ pub fn draw_pin_panel(s: UiState, mut v: ui.View<UiMsg>) {
             let notice = if s.snap.refreshing { core.pins.Status.Missing }
                 else if complete { core.pins.Status.CatchingUp }
                 else if s.pin_notice != .Ready { s.pin_notice } else { ready }
-            let help = if s.snap.is_demo && started && ready == .NoDrop {
+            let help = if s.info.local_codex && notice == .MixedAccounts {
+                t(lang, "本机有多个活跃账号，已分别统计，暂时无法手动标记。", "Multiple accounts tracked separately. Manual pins unavailable.")
+            } else if s.snap.is_demo && started && ready == .NoDrop {
                 t(lang, "演示模式下，模拟消耗即可查看实时估算。", "Demo only. Simulate usage to see the live estimate.")
             } else { pin_help(lang, notice, started) }
             v.text("help", help, if notice == .Ready || notice == .NoDrop { hint_st } else { warn_st })

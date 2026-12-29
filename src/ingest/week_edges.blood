@@ -1,0 +1,138 @@
+namespace ingest.codex_scanner
+
+/// Keep both timestamps until observations from parallel files can be
+/// ordered together. The API cache has its own bounded per-level format.
+priv fn observe_log_week(mut h: core.cycles.CodexHistory, reset_sec: i64, pct: f64, plan: str, at: i64) {
+    let reset = reset_sec * 1000
+    if at < reset - core.cycles.WEEK_MS - core.cycles.RESET_DRIFT_MS ||
+        at > reset + core.cycles.RESET_DRIFT_MS { return }
+    if pct != std.f64.round(pct) {
+        core.cycles.observe_week(mut h, "codex", 10_080, reset_sec, pct, plan, at)
+        return
+    }
+    if !h.limits.is_empty() {
+        let i = h.limits.len() - 1
+        if h.limits[i].reset_ms == reset && h.limits[i].pct == pct && h.limits[i].plan == plan &&
+            h.limits[i].count == 1 && at >= h.limits[i].first_ms {
+            h.limits[i].last_ms = at
+            h.limits[i].count = 2
+            return
+        }
+    }
+    h.limits.push(core.cycles.LimitSample {
+        reset_ms: reset, first_ms: at, last_ms: at, first_pct: pct, pct, peak_pct: pct,
+        count: 1, plan: plan.clone(),
+    })
+}
+
+priv struct LevelTimes {
+    owner: str
+    reset: i64
+    first: [i64; 101] = [0; 101]
+}
+
+/// Files only need separate summaries on the two sides of a higher
+/// reading. All times on one side still compress to first, last and count.
+priv fn level_times(mut weeks: Vec<LevelTimes>, owner: str, reset: i64) -> u64 {
+    for i in 0..weeks.len() {
+        if weeks[i].owner == owner && core.types.abs_diff_i64(weeks[i].reset, reset) <= 10_000 { return i }
+    }
+    weeks.push(LevelTimes { owner: owner.clone(), reset })
+    weeks.len() - 1
+}
+
+/// A timestamp outside the week must never displace a valid endpoint.
+priv fn partition(at: i64, reset: i64, cut: i64) -> u8 {
+    if at < reset - core.cycles.WEEK_MS { 0u8 }
+    else if at >= reset { 3u8 }
+    else if at < cut { 1u8 }
+    else { 2u8 }
+}
+
+priv fn merge_level(mut rows: Vec<core.cycles.LimitSample>, s: core.cycles.LimitSample, cut: i64) {
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if rows[i].reset_ms != s.reset_ms || rows[i].pct != s.pct ||
+            partition(rows[i].first_ms, s.reset_ms, cut) != partition(s.first_ms, s.reset_ms, cut) ||
+            rows[i].plan != s.plan { continue }
+        rows[i].first_ms = std.num.min<i64>(rows[i].first_ms, s.first_ms)
+        rows[i].last_ms = std.num.max<i64>(rows[i].last_ms, s.last_ms)
+        rows[i].count += s.count
+        return
+    }
+    rows.push(s.clone())
+}
+
+/// A previous build may have discarded either the end of a plateau
+/// or a newer short window. Recover only the meters, never the charges.
+priv fn recover_meters(
+    mut cp: ingest.checkpoint.FileCheckpoint, now_ms: i64,
+) -> bool needs { std.sys.Fs } {
+    let ids = core.accounting.IdentityIndex.new(0)
+    let empty = ingest.speed_journal.SpeedJournalIndex.empty()
+    // If the source is no longer readable, retain its previous checkpoint.
+    let .Some(fresh) = (try scan_codex_file(cp.file_path, cp.source_id, .None, mut ids, empty, now_ms)).ok()
+        else { return false }
+    if fresh.checkpoint.history.account_hash != cp.history.account_hash ||
+        fresh.checkpoint.file_size != cp.file_size || fresh.checkpoint.mtime_ns != cp.mtime_ns { return false }
+    cp.history.limits = std.mem.take(mut fresh.checkpoint.history.limits)
+    cp.live_5h_pct = fresh.checkpoint.live_5h_pct
+    cp.live_5h_reset_ms = fresh.checkpoint.live_5h_reset_ms
+    cp.live_5h_ts_ms = fresh.checkpoint.live_5h_ts_ms
+    true
+}
+
+pub fn compact_week_levels(
+    mut files: Vec<ingest.checkpoint.FileCheckpoint>, now_ms: i64, check_saved_pairs: bool,
+) needs { std.sys.Fs } {
+    let weeks: Vec<LevelTimes> = []
+    for cp in files {
+        if cp.history.external { continue }
+        let owner = cp.history.account_hash.clone() ?? cp.source_id.clone()
+        for s in cp.history.limits {
+            if s.first_pct != std.f64.round(s.first_pct) || s.first_pct < 0.0 || s.first_pct > 100.0 { continue }
+            let t = if s.first_ms >= s.reset_ms - core.cycles.WEEK_MS { s.first_ms } else { s.last_ms }
+            if t < s.reset_ms - core.cycles.WEEK_MS || t >= s.reset_ms || t > now_ms { continue }
+            let i = level_times(mut weeks, owner, s.reset_ms)
+            let p = s.first_pct.to_u64()
+            if weeks[i].first[p] == 0 || t < weeks[i].first[p] { weeks[i].first[p] = t }
+        }
+    }
+    for j in 0..files.len() {
+        if files[j].history.external || files[j].history.limits.is_empty() { continue }
+        let owner = files[j].history.account_hash.clone() ?? files[j].source_id.clone()
+        let recover = for s in files[j].history.limits {
+            if s.count <= 2 || s.pct < 0.0 || s.pct > 100.0 || s.pct != std.f64.round(s.pct) { continue }
+            let i = level_times(mut weeks, owner, s.reset_ms)
+            let cut = if s.pct == 100.0 { 0i64 } else { weeks[i].first[s.pct.to_u64() + 1] }
+            if partition(s.first_ms, s.reset_ms, cut) != partition(s.last_ms, s.reset_ms, cut) { break true }
+        } else { false }
+        // A cached late pair can have overwritten the only active 5h
+        // reading. A still-current 5h paired with an old week is valid.
+        let paired = check_saved_pairs && files[j].live_5h_ts_ms == files[j].live_7d_ts_ms &&
+            files[j].live_5h_ts_ms > now_ms - core.types.FIVE_HOURS_MS &&
+            files[j].live_5h_pct.is_some() && files[j].live_7d_reset_ms > 0 &&
+            superseded_week(files[j].history, files[j].live_7d_reset_ms, files[j].live_7d_ts_ms)
+        if (recover || paired) && !recover_meters(mut files[j], now_ms) { continue }
+        let rows: Vec<core.cycles.LimitSample> = []
+        for s in files[j].history.limits {
+            if s.pct < 0.0 || s.pct > 100.0 || s.pct != std.f64.round(s.pct) || s.first_pct != s.pct {
+                rows.push(s.clone())
+                continue
+            }
+            let i = level_times(mut weeks, owner, s.reset_ms)
+            let cut = if s.pct == 100.0 { 0i64 } else { weeks[i].first[s.pct.to_u64() + 1] }
+            if s.count == 2 && partition(s.first_ms, s.reset_ms, cut) != partition(s.last_ms, s.reset_ms, cut) {
+                let single = s.clone()
+                single.count = 1
+                for at in [s.first_ms, s.last_ms] {
+                    single.first_ms = at
+                    single.last_ms = at
+                    merge_level(mut rows, single, cut)
+                }
+            } else { merge_level(mut rows, s, cut) }
+        }
+        files[j].history.limits = move rows
+    }
+}

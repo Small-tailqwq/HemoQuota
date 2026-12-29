@@ -44,7 +44,7 @@ pub struct LimitSample {
     pub plan: str = ""
 }
 
-/// 1-second usage bucket per `(second_ms, model, speed)` (`Bucket` in `cycleHistory.ts`).
+/// Millisecond usage bucket. Previously saved buckets retain whole-second precision.
 @derive(Eq, Show, Default, bind.Pack)
 pub struct HistoryBucket {
     pub timestamp_ms: i64 = 0
@@ -243,14 +243,13 @@ pub fn add_history_usage(
     cost_usd: f64,
     merge_tail: bool,
 ) {
-    let sec_ms: i64 = (timestamp_ms / 1000) * 1000
     let added_tokens: u64 = input + cached + output
     if added_tokens == 0 { return }
 
     if merge_tail && !history.usage.is_empty() {
         let i = history.usage.len() - 1
         // Repricing a combined bucket must not turn short prompts into a long one.
-        if history.usage[i].timestamp_ms == sec_ms
+        if history.usage[i].timestamp_ms == timestamp_ms
             && history.usage[i].model == model
             && history.usage[i].speed == speed
             && history.usage[i].input + history.usage[i].cached + input + cached <= core.credits.LONG_PROMPT_LIMIT {
@@ -263,7 +262,7 @@ pub fn add_history_usage(
         }
     }
     history.usage.push(HistoryBucket {
-        timestamp_ms: sec_ms,
+        timestamp_ms,
         model: model.clone(),
         speed,
         input,
@@ -405,6 +404,31 @@ priv struct BucketRef {
     bucket: u64
 }
 
+/// A delayed plateau may now have two summaries. Require evidence from
+/// the same source on both sides of the higher reading.
+priv fn repeated_level(
+    last: LimitSample, group: [LimitSample], histories: [CodexHistory], indexes: [u64],
+) -> bool {
+    let high = 0i64
+    for s in group {
+        if s.reset_ms == last.reset_ms && s.first_pct > last.pct + 5.0 &&
+            s.first_ms < last.last_ms && s.first_ms > high { high = s.first_ms }
+    }
+    if high == 0 { return false }
+    for i in indexes {
+        if i >= histories.len || histories[i].external { continue }
+        let earlier = false
+        let recent = false
+        for s in histories[i].limits {
+            if s.reset_ms != last.reset_ms || s.first_pct != last.pct || s.pct != last.pct { continue }
+            if s.first_ms < high { earlier = true }
+            if s.last_ms == last.last_ms { recent = true }
+        }
+        if earlier && recent { return true }
+    }
+    false
+}
+
 /// Replay a group's weekly cycles without copying neighboring accounts.
 /// Keep usage windows half-open and check late observations separately.
 pub fn replay_weeks(
@@ -414,12 +438,16 @@ pub fn replay_weeks(
     now_ms: i64,
     active_reset: Option<i64>,
     include_open: bool,
+    mut measurements: WeekMeasurements,
 ) -> Vec<core.types.CycleReport> {
     let all_limits: Vec<LimitSample> = []
     let usage_count: u64 = 0
     for i in indexes {
         if i >= histories.len || histories[i].external { continue }
-        for s in histories[i].limits { all_limits.push(s.clone()) }
+        for s in histories[i].limits {
+            if measurements.local_only && s.reset_ms - WEEK_MS > now_ms { continue }
+            all_limits.push(s.clone())
+        }
         usage_count += histories[i].usage.len()
     }
 
@@ -495,10 +523,17 @@ pub fn replay_weeks(
         }
         let first_s: LimitSample = weeks[idx].group[first_i].clone()
         let last_s: LimitSample = weeks[idx].group[last_i].clone()
-        let pct: f64 = last_s.pct
+        // The first exhausted reading closes the meter for this reset.
+        // A delayed lower reading can still be displayed as the raw log
+        // percentage, but cannot reopen the balance or price a closed week.
+        let exhausted = measurements.local_only && (for s in weeks[idx].group {
+            if s.first_pct == 100.0 && s.first_ms >= start_ms && s.first_ms < end_ms && s.first_ms <= now_ms &&
+                core.types.abs_diff_i64(s.reset_ms, reset_ms) <= 10_000 { break true }
+        } else { false })
+        let pct: f64 = if exhausted { 100.0 } else { last_s.pct }
 
         let dropped: bool = for s in weeks[idx].group {
-            if s.peak_pct > pct + 5.0 { break true }
+            if s.last_ms >= start_ms && s.first_ms < end_ms && s.peak_pct > pct + 5.0 { break true }
         } else {
             false
         }
@@ -515,6 +550,7 @@ pub fn replay_weeks(
         let business: bool = core.types.is_business_plan(plan)
 
         let models: Vec<core.types.CycleModel> = []
+        let first_bucket = cursor
         while cursor < all_usage.len() && all_usage[cursor].timestamp_ms < end_ms {
             let row_ts: i64 = all_usage[cursor].timestamp_ms
             if row_ts >= start_ms {
@@ -549,6 +585,26 @@ pub fn replay_weeks(
             cursor += 1
         }
         if models.is_empty() { continue }
+
+        // A parallel session can repeat its earlier level after another
+        // session has advanced. Preserve a display fit only across that
+        // specific repeat. The partial flag still excludes it from learning.
+        let repeated = dropped && !late && repeated_level(last_s, weeks[idx].group.view_of(), histories, indexes)
+        if (measurements.local_only || !measurements.chats.is_empty() || !measurements.confirmed.is_empty()) &&
+            (!dropped || repeated) && last_s.last_ms <= now_ms &&
+            (pct >= 5.0 || repeated) && pct <= 100.0 && pct == std.f64.round(pct) {
+            if shared_fit(weeks[idx], all_usage.view_of()[first_bucket..cursor],
+                histories, start_ms, end_ms, business, measurements) is .Some(fit) {
+                measurements.fits.insert(reset_ms, fit)
+            }
+        }
+        // Never teach a closed offline week that its local subtotal was
+        // the allowance just because the shared meter reached its ceiling.
+        if measurements.local_only && (pct == 100.0 || dropped) && !measurements.fits.contains(reset_ms) {
+            measurements.fits.insert(reset_ms, SharedFit {
+                full: .None, points: 0, confirmed: false, pct, at_credits: 0.0,
+            })
+        }
 
         models.sort_by { a, b =>
             if b.tokens < a.tokens { Ordering.Less }

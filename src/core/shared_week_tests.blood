@@ -1,0 +1,264 @@
+namespace core.cycles
+
+priv fn capacity(samples: Vec<Sample>, confirmed: bool) -> Option<f64> {
+    let fit = SharedFit { full: .None, pct: 0.0, at_credits: 0.0, points: samples.len(), confirmed }
+    fit_capacity(mut fit, samples.view_of())
+    fit.full
+}
+
+test "mixed weeks: both background rates can be positive at every crossing" {
+    // Known 120 C/point, plus usage before our first observation. At no
+    // point is the hidden debit zero for a whole interval.
+    let samples: Vec<Sample> = []
+    let outside: f64 = 0.0
+    let inside: f64 = 0.0
+    let pct: f64 = 8.0
+    for (a, b) in [(8.0f64, 0.0f64), (7.0, 4.0), (6.0, 0.0), (1.0, 9.0),
+                   (3.0, 8.0), (6.0, 1.0), (7.0, 2.0), (3.0, 4.0)] {
+        outside += a
+        inside += b
+        pct += 1.0
+        let credits = 120.0 * pct - 980.0 - 3.0 * outside - 7.0 * inside
+        samples.push(Sample { pct, credits, outside, inside })
+    }
+    let .Some(full) = capacity(samples, false) else { assert false; return }
+    assert full > 11999.999 && full < 12000.001
+}
+
+test "mixed weeks: missing variation, too few points or a large unexplained jump" {
+    let samples: Vec<Sample> = []
+    for i in 1u64..7 {
+        let p = i.to_f64()
+        samples.push(Sample { pct: p, credits: p * 15.0, outside: p * 5.0, inside: 0.0 })
+        if i < 6 { assert capacity(samples, true).is_none() }
+    }
+    // An exact time/percentage tie cannot distinguish the two sources.
+    assert capacity(samples, false).is_none()
+    assert capacity(samples, true) == .Some(1500.0)
+    samples[1].outside = 13.0
+    samples[2].credits = 200.0
+    assert capacity(samples, true).is_none()
+    assert capacity(samples, false).is_none()
+}
+
+test "mixed weeks: a nearly uniform clock cannot support a precise allowance even with zero residuals" {
+    for scale in [0.25f64, 1.0, 3.0] {
+        for split in [false, true] {
+            let samples: Vec<Sample> = []
+            for i in 1u64..21 {
+                let p = i.to_f64()
+                let sign = if i % 2 == 0 { 1.0f64 } else { -1.0f64 }
+                let t = 150.0 * p + sign
+                // Both clocks vary, but their sum is almost proportional to the meter.
+                let inside = if split { 60.0 * p + (i % 3).to_f64() * 20.0 } else { 0.0 }
+                samples.push(Sample { pct: p, credits: (240.0 * p - 2.0 * sign) * scale,
+                    outside: t - inside, inside })
+            }
+            let pure = capacity(samples, true) ?? 0.0
+            assert pure > 23990.0 * scale && pure < 24010.0 * scale
+            assert capacity(samples, false).is_none()
+        }
+    }
+}
+
+test "mixed weeks: slow clock drift must not accumulate into evidence of a larger allowance" {
+    for direction in [-1.0f64, 1.0] {
+        let rows: Vec<Sample> = []
+        for i in 1u64..61 {
+            let p = i.to_f64()
+            let drift = 2.0 * direction * std.num.min<f64>(p, 60.0 - p)
+            let t = 150.0 * p + drift
+            // A 3 C midpoint error can be fitted exactly as a 0.1 C/s debit.
+            let c = 240.0 * p + 0.1 * (30.0 * direction - drift)
+            rows.push(Sample { pct: p, credits: c, outside: t, ..Sample {} })
+        }
+        let confirmed = capacity(rows, true) ?? 0.0
+        assert confirmed > 23998.0 && confirmed < 24002.0
+        assert capacity(rows, false).is_none()
+    }
+}
+
+test "mixed weeks: a weighted combination of two clocks can hide slow drift" {
+    let rows: Vec<Sample> = []
+    let inside = 0.0
+    for i in 1u64..61 {
+        let p = i.to_f64()
+        let drift = 2.0 * std.num.min<f64>(p, 60.0 - p)
+        inside += if i % 2 == 0 { 140.0f64 } else { 10.0f64 }
+        rows.push(Sample { pct: p, credits: 240.0 * p + 0.4 * (30.0 - drift),
+            outside: 150.0 * p + drift - 0.5 * inside, inside })
+    }
+    assert capacity(rows, false).is_none()
+}
+
+test "mixed weeks: a single change in pace cannot disambiguate two regular prices" {
+    for fixed in [false, true] {
+        let rows: Vec<Sample> = []
+        let clock = 0.0
+        let c = 0.0
+        for i in 1u64..66 {
+            clock += if i <= 30 { 150.0f64 } else { 200.0f64 }
+            c += if fixed || i <= 30 { 280.0f64 } else { 240.0f64 }
+            rows.push(Sample { pct: i.to_f64(), credits: c, outside: clock })
+        }
+        let pure = capacity(rows, true) ?? 0.0
+        if fixed {
+            assert pure > 27999.9 && pure < 28000.1
+            let auto = capacity(rows, false) ?? 0.0
+            assert auto > 27999.9 && auto < 28000.1
+        } else {
+            assert pure > 23999.9 && pure < 24000.1
+            assert capacity(rows, false).is_none()
+        }
+    }
+}
+
+/// Both fixtures have a varied first half and a nearly uniform second half.
+priv fn weak_tail(first: f64, last: f64, rate: f64, block: u64) -> Vec<Sample> {
+    let samples: Vec<Sample> = []
+    let t = 0.0
+    let c = 0.0
+    for i in 1u64..61 {
+        let sign = if i % (2 * block) < block { 1.0f64 } else { -1.0f64 }
+        let jitter = if block == 1 { 15.0f64 } else { 20.0f64 }
+        let dt = if i <= 30 { 150.0 + 50.0 * sign } else { 200.0 + jitter * sign }
+        t += dt
+        c += (if i <= 30 { first } else { last }) - rate * dt
+        samples.push(Sample { pct: i.to_f64(), outside: t, credits: c })
+    }
+    samples
+}
+
+test "mixed weeks: a regular tail can disprove a pooled estimate without pricing the new allowance" {
+    let samples = weak_tail(70.0, 60.0, 0.0, 1)
+    let pure = capacity(samples, true) ?? 0.0
+    assert pure > 5999.999 && pure < 6000.001
+    assert capacity(samples, false).is_none()
+    let steady = capacity(weak_tail(100.0, 100.0, 0.2, 1), false) ?? 0.0
+    assert steady > 9999.999 && steady < 10000.001
+}
+
+test "mixed weeks: a weak tail with real background usage still refutes a pooled allowance" {
+    assert capacity(weak_tail(70.0, 60.0, 0.2, 5), false).is_none()
+    let steady = capacity(weak_tail(100.0, 100.0, 0.2, 5), false) ?? 0.0
+    assert steady > 9999.999 && steady < 10000.001
+}
+
+test "mixed weeks: a stopped clock stays exactly inactive after centering" {
+    let rows: Vec<Sample> = []
+    for i in 0u64..67 {
+        let p = 30.0 + i.to_f64()
+        let elapsed = p * 80.0 + (i % 3).to_f64() * 25.0
+        rows.push(Sample { pct: p, credits: p * 175.0 - elapsed * 0.15, outside: elapsed, inside: 1415.0 })
+    }
+    let .Some(slope) = week_slope(rows.view_of(), false) else { assert false; return }
+    assert slope.inside_step == 0.0 && slope.inside == 0.0
+    assert slope.reliable && slope.point > 174.999 && slope.point < 175.001
+}
+
+test "mixed weeks: a sustained slope change supersedes the earlier slope in either direction" {
+    for next in [96.0f64, 210.0] {
+        for gap in [0u64, 4u64] {
+            let jumps: Vec<Crossing> = []
+            let ticks = 0i64
+            let c = 0.0
+            for i in 1u64..47 {
+                ticks += if i % 3 == 0 { 95000i64 } else { 26000i64 }
+                let p = if i > 18 { (i + gap).to_f64() } else { i.to_f64() }
+                c += if i > 18 { next } else { 150.0 }
+                let local = c - 0.25 * ticks.to_f64() / 1000.0
+                jumps.push(Crossing {
+                    before: Reading { at: ticks - 100, pct: p - 1.0, credits: local - 1.0 },
+                    after: Reading { at: ticks + 100, pct: p, credits: local + 1.0 },
+                })
+            }
+            let m = WeekMeasurements { local_only: true, ..WeekMeasurements {} }
+            let .Some(fit) = fit_crossings(jumps.view_of(), 0, jumps[45].after, m, 0, 5000000) else {
+                assert false; return
+            }
+            let full = fit.full ?? 0.0
+            assert full > next * 100.0 - 0.001 && full < next * 100.0 + 0.001
+            if gap > 0 { assert fit.segment_from == 23 }
+            else { assert fit.segment_from == 18 || fit.segment_from == 19 }
+        }
+    }
+}
+
+test "mixed weeks: accelerating background spend alone is not evidence of a capacity shift" {
+    let rows: Vec<Sample> = []
+    let t = 0.0
+    for i in 1u64..49 {
+        t += 45.0 + 2.0 * i.to_f64() + if i % 3 == 0 { 55.0 } else { 0.0 }
+        rows.push(Sample { pct: i.to_f64(), outside: t, ..Sample {} })
+    }
+    for i in 0..rows.len() {
+        let ratio = rows[i].outside / t
+        rows[i].credits = 180.0 * (rows[i].pct - 0.5) - 1728.0 * ratio * ratio
+    }
+    let fit = SharedFit { full: .None, pct: 48.0, at_credits: rows[47].credits, points: 48, confirmed: false }
+    fit_capacity(mut fit, rows.view_of())
+    assert fit.segment_from == 0 && fit.full.is_none()
+}
+
+test "mixed weeks: a changing request cadence cannot hide accelerating shared usage" {
+    let rows: Vec<Sample> = []
+    let t = 0.0
+    for i in 1u64..21 {
+        t += if i <= 10 { 50.0f64 } else { 100.0f64 }
+        if i % 3 == 0 { t += 40.0 }
+        rows.push(Sample { pct: i.to_f64(), outside: t, ..Sample {} })
+    }
+    for i in 0..rows.len() {
+        let ratio = rows[i].outside / t
+        rows[i].credits = 180.0 * rows[i].pct - 540.0 * ratio * ratio
+    }
+    let .Some(whole) = week_slope(rows.view_of(), false) else { assert false; return }
+    assert whole.reliable && whole.point > 220.0
+    assert capacity(rows, false).is_none()
+}
+
+test "mixed weeks: overlapping activity counts once, a subsequent update cannot relabel earlier data" {
+    let measurements = WeekMeasurements {}
+    measurements.chats.push(core.types.TimeInterval { start_ms: 12500, end_ms: 33500 })
+    measurements.chats.push(core.types.TimeInterval { start_ms: 21000, end_ms: 52000 })
+    measurements.chats.push(core.types.TimeInterval { start_ms: 1000, end_ms: 200000 })
+    let jumps: Vec<Crossing> = []
+    let pct: f64 = 1.0
+    for t in [3000i64, 11000, 23000, 30000, 38000, 56000, 62000, 80000] {
+        let inside = std.num.max<i64>(0, std.num.min<i64>(t, 52000) - 12500).to_f64() / 1000.0
+        let outside = t.to_f64() / 1000.0 - inside
+        let c = pct * 100.0 - 2.0 * outside - 4.0 * inside
+        jumps.push(Crossing {
+            before: Reading { at: t - 10, pct: pct - 1.0, credits: c - 1.0 },
+            after: Reading { at: t + 10, pct, credits: c + 1.0 },
+        })
+        pct += 1.0
+    }
+    let .Some(fit) = fit_crossings(jumps.view_of(), 0, jumps[7].after, measurements, 0, 500000) else { assert false; return }
+    assert !fit.confirmed && fit.points == 8
+    let full = fit.full ?? 0.0
+    assert full > 9999.999 && full < 10000.001
+    assert (fit.median_c ?? 0.0) < 10000.0
+}
+
+test "mixed weeks: a long gap and a skipped level have independent offsets" {
+    let samples: Vec<Sample> = []
+    let t = 0i64
+    let pct: f64 = 0.0
+    let debit: f64 = 0.0
+    for dt in [2i64, 7, 3, 18000, 1, 6, 4, 8, 3, 2, 5] {
+        if dt == 18000 { debit += 30.0 }
+        if dt == 8 { pct += 4.0; debit += 330.0 }
+        t += dt
+        pct += 1.0
+        let credits = 100.0 * pct - debit - t.to_f64() * 0.002
+        samples.push(Sample { at: t * 1000, pct, credits, outside: t.to_f64() })
+    }
+    let full = capacity(samples, false) ?? 0.0
+    assert full > 9999.999 && full < 10000.001
+    let isolated: Vec<Sample> = []
+    for i in 1u64..9 {
+        isolated.push(Sample { pct: i.to_f64() * 2.0, credits: i.to_f64() * 180.0 })
+    }
+    assert capacity(isolated, false).is_none()
+}

@@ -305,7 +305,8 @@ int32_t hq_codex_poll_speed_tags(
     return HQ_SQLITE_OK;
 }
 
-int32_t hq_codex_legacy_speeds(
+static int32_t read_three_columns(
+    const char *query,
     const uint8_t *db_path_ptr, size_t db_path_len,
     uint8_t *out_buf, size_t out_cap, uint64_t *out_len
 ) {
@@ -323,7 +324,7 @@ int32_t hq_codex_legacy_speeds(
     }
     sqlite3_stmt *stmt = NULL;
     g_sql.busy_timeout(db, 200);
-    if (g_sql.prepare_v2(db, HQ_LEGACY_SPEEDS_SQL, -1, &stmt, NULL) != SQLITE_OK_CODE || !stmt) {
+    if (g_sql.prepare_v2(db, query, -1, &stmt, NULL) != SQLITE_OK_CODE || !stmt) {
         g_sql.close_v2(db);
         return HQ_SQLITE_ERR_QUERY;
     }
@@ -345,6 +346,16 @@ int32_t hq_codex_legacy_speeds(
     if (rc != SQLITE_DONE_CODE && rc != SQLITE_ROW_CODE) return HQ_SQLITE_ERR_QUERY;
     *out_len = (uint64_t)pos;
     return HQ_SQLITE_OK;
+}
+
+int32_t hq_codex_legacy_speeds(const uint8_t *path, size_t len,
+                               uint8_t *buf, size_t cap, uint64_t *out_len) {
+    return read_three_columns(HQ_LEGACY_SPEEDS_SQL, path, len, buf, cap, out_len);
+}
+
+int32_t hq_codex_chat_activity(const uint8_t *path, size_t len,
+                               uint8_t *buf, size_t cap, uint64_t *out_len) {
+    return read_three_columns(HQ_CHAT_ACTIVITY_SQL, path, len, buf, cap, out_len);
 }
 
 int32_t hq_skydive_read_timestamps(

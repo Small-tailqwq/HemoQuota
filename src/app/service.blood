@@ -23,6 +23,9 @@ pub struct AppService {
     pub pin_week_at: i64 = 0
     codex_marker: Option<str> = .None
     api_week: core.cycles.CodexHistory = core.cycles.CodexHistory {}
+    chat_activity: Vec<core.cycles.ChatActivity> = []
+    check_saved_pairs: bool = false
+    pub codex_only: Vec<core.types.TimeInterval> = []
     claude_marker: Option<str> = .None
 }
 
@@ -41,6 +44,7 @@ pub fn AppService.init_with_paths(config_path: str, ledger_path: str) -> AppServ
         config_path: config_path.clone(),
         ledger_path: ledger_path.clone(),
         config,
+        check_saved_pairs: !ledger.checkpoints.is_empty(),
         ledger,
         codex_schedule: hemoquota.net.CodexPollSchedule {},
         claude_schedule: hemoquota.net.ClaudePollSchedule {},
@@ -102,13 +106,16 @@ pub fn AppService.update_config(
 
 /// Reset binary ledger cache on disk and in memory.
 pub fn AppService.reset_cache(mut svc: AppService) needs { std.sys.Fs } {
-    let _removed: bool = store.snapshot.reset_ledger(svc.ledger_path)
-    store.weekly.clear(svc.ledger_path)
+    if !svc.info.local_codex {
+        let _removed: bool = store.snapshot.reset_ledger(svc.ledger_path)
+        store.weekly.clear(svc.ledger_path)
+    }
     svc.ledger = store.snapshot.PersistedLedger {}
     svc.last_save = .Failed
     svc.pin_account = .None
     svc.pin_auth = ""
     svc.api_week = core.cycles.CodexHistory {}
+    svc.chat_activity = []
     svc.codex_schedule = hemoquota.net.CodexPollSchedule {}
     svc.claude_schedule = hemoquota.net.ClaudePollSchedule {}
     svc.last_codex_res = .None
@@ -123,9 +130,9 @@ priv fn proxy_mode_u32(mode: app.state.ProxyMode) -> u32 {
     }
 }
 
-priv fn format_short_date(ms: i64) -> str {
+priv fn format_short_date(ms: i64) -> str needs { std.sys.Clock } {
     let ts: std.time.Timestamp = std.time.Timestamp { ns: ms * 1_000_000 }
-    let dt: std.time.DateTime = std.time.utc(ts)
+    let .Some(dt) = (try std.time.local(ts)).ok() else { return "--/--" }
     let m: u64 = dt.date.month.to_u64()
     let d: u64 = dt.date.day.to_u64()
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
@@ -206,22 +213,65 @@ priv fn checkpoint_matches_account(cp: ingest.checkpoint.FileCheckpoint, active_
     }
 }
 
-/// Without credentials, display the owner of the newest still-active local
-/// meter. Use that same account for both windows, the plan and the burn curve.
-priv fn local_meter_owner(checkpoints: [ingest.checkpoint.FileCheckpoint], now_ms: i64) -> Option<str> {
-    let newest = 0i64
-    let owner: Option<str> = .None
+@derive(Default)
+priv struct LocalMeter {
+    owner: Option<str> = .None
+    five_ms: i64 = 0
+    five_reset: i64 = 0
+    five_pct: Option<f64> = .None
+    week_ms: i64 = 0
+    reset_ms: i64 = 0
+    pct: Option<f64> = .None
+    plan: str = ""
+}
+
+priv fn observe_local_week(mut m: LocalMeter, at: i64, reset: i64, pct: f64, plan: str, now: i64) {
+    if reset <= now || reset - core.cycles.WEEK_MS > now || at > now { return }
+    let same = core.types.abs_diff_i64(reset, m.reset_ms) <= core.cycles.RESET_DRIFT_MS
+    if (same && at < m.week_ms) || (!same && reset < m.reset_ms) { return }
+    m.week_ms = at
+    m.reset_ms = reset
+    m.pct = .Some(pct)
+    if !plan.is_empty() || !same { m.plan = plan.clone() }
+}
+
+/// Resolve superseded deadlines within each account before comparing
+/// timestamps across accounts. A late old message cannot select its owner.
+priv fn local_meter(checkpoints: [ingest.checkpoint.FileCheckpoint], active: Option<str>, now: i64) -> LocalMeter {
+    let meters: Vec<LocalMeter> = []
     for cp in checkpoints {
-        if cp.history.external || cp.history.account_hash.is_none() { continue }
-        let five = if cp.live_5h_pct.is_some() && cp.live_5h_reset_ms > now_ms { cp.live_5h_ts_ms } else { 0 }
-        let week = if cp.live_7d_pct.is_some() && cp.live_7d_reset_ms > now_ms { cp.live_7d_ts_ms } else { 0 }
-        let stamp = std.num.max<i64>(five, week)
-        if stamp > 0 && stamp <= now_ms && stamp >= newest {
-            owner = cp.history.account_hash.clone()
-            newest = stamp
+        if cp.history.external || (active.is_some() && cp.history.account_hash != active) { continue }
+        let i = for j in 0..meters.len() {
+            if meters[j].owner == cp.history.account_hash { break j }
+        } else { meters.len() }
+        if i == meters.len() { meters.push(LocalMeter { owner: cp.history.account_hash.clone() }) }
+        if cp.live_5h_pct.is_some() && cp.live_5h_reset_ms > now && cp.live_5h_ts_ms <= now &&
+            cp.live_5h_reset_ms - core.types.FIVE_HOURS_MS <= now {
+            let same = core.types.abs_diff_i64(cp.live_5h_reset_ms, meters[i].five_reset) <= 10_000
+            if (same && cp.live_5h_ts_ms >= meters[i].five_ms) || (!same && cp.live_5h_reset_ms > meters[i].five_reset) {
+                meters[i].five_ms = cp.live_5h_ts_ms
+                meters[i].five_reset = cp.live_5h_reset_ms
+                meters[i].five_pct = cp.live_5h_pct
+            }
+        }
+        for s in cp.history.limits {
+            observe_local_week(mut meters[i], s.last_ms, s.reset_ms, s.pct, s.plan, now)
+        }
+        if cp.live_7d_pct is .Some(pct) {
+            observe_local_week(mut meters[i], cp.live_7d_ts_ms, cp.live_7d_reset_ms, pct, cp.live_plan, now)
         }
     }
-    owner
+    let selected = LocalMeter {}
+    let newest = 0i64
+    for m in move meters {
+        let stamp = std.num.max<i64>(m.five_ms, m.week_ms)
+        if stamp == 0 || (selected.owner.is_some() && m.owner.is_none()) { continue }
+        if stamp >= newest || (selected.owner.is_none() && m.owner.is_some()) {
+            newest = stamp
+            selected = move m
+        }
+    }
+    move selected
 }
 
 /// Use an opaque account + plan key. Without a login, a single recent
@@ -246,7 +296,7 @@ priv fn pin_scope(
     (scope, identity)
 }
 
-/// Aggregate 1-second `CodexHistory` buckets in `[start_ms, end_ms)` into per-(model, speed) rows,
+/// Aggregate `CodexHistory` buckets in `[start_ms, end_ms)` into per-(model, speed) rows,
 /// scoped to `active_account` when known.
 priv fn collect_window_models(
     checkpoints: [ingest.checkpoint.FileCheckpoint],
@@ -610,6 +660,7 @@ pub fn AppService.refresh(
     hemoquota.ffi.HttpClient,
     hemoquota.ffi.SqliteRo,
 } {
+    if svc.info.local_codex { return svc.refresh_local_pins(now_ms) }
     let timer: std.time.Timer = std.time.Timer.start()
     let codex_home: str = hemoquota.net.codex_home_dir()
     let p_mode: u32 = proxy_mode_u32(svc.config.proxy_mode)
@@ -920,13 +971,15 @@ pub fn AppService.refresh_local_pins(mut svc: AppService, now_ms: i64) -> app.st
     let timer = std.time.Timer.start()
     let home = hemoquota.net.codex_home_dir()
     let (total, cached) = scan_codex_logs(mut svc, home, now_ms)
+    // A cold scan may already contain readings that arrived after it began.
+    let as_of = std.num.max<i64>(now_ms, std.sys.Clock.wall().ns / 1_000_000)
     let snap = svc.ledger.last_snapshot.clone() ?? app.state.AppSnapshot {}
-    snap.now_ms = now_ms
-    snap.last_updated_ms = now_ms
+    snap.now_ms = as_of
+    snap.last_updated_ms = as_of
     snap.config = svc.config
     snap.scan_files_total = total
     snap.scan_files_cached = cached
-    fill_codex(mut svc, mut snap, home, now_ms)
+    fill_codex(mut svc, mut snap, home, as_of)
     snap.last_scan_ms = timer.elapsed_ms()
     snap
 }
@@ -937,6 +990,7 @@ priv fn scan_codex_logs(mut svc: AppService, codex_home: str, now_ms: i64) -> (u
     let speed_changes = 0u64
     // 1. Poll Codex speed tags from logs_2.sqlite (gracefully no-ops if DLL or DB absent).
     if svc.config.codex_enabled {
+        svc.chat_activity = ingest.chat_activity.read(codex_home)
         let logs_db: str = std.path.join(codex_home, "logs_2.sqlite")
         speed_changes = ingest.speed_journal.poll_speed_journal(mut svc.ledger.speed_journal, logs_db)
     }
@@ -978,6 +1032,9 @@ priv fn scan_codex_logs(mut svc: AppService, codex_home: str, now_ms: i64) -> (u
                 // across warm scans instead of cloning it twice and opening the file.
                 let prev = std.mem.take(mut svc.ledger.checkpoints[idx])
                 if !prev.needs_reindex(journal_idx, now_ms) && (try std.sys.Fs.stat(fpath)).ok() is .Some(st) && prev.unchanged(ingest.zstd_stream.is_codex_archive(fpath), st.len, st.modified.ns) {
+                    // A session can move into an archive without changing its
+                    // identity or mtime. Recover meter boundaries from its current path.
+                    prev.file_path = fpath.clone()
                     if speed_changes > 0 { prev.reconcile_speeds(journal_idx) }
                     scan_cached += 1
                     next_cps.push(move prev)
@@ -1015,6 +1072,8 @@ priv fn scan_codex_logs(mut svc: AppService, codex_home: str, now_ms: i64) -> (u
                 },
             }
         }
+        ingest.codex_scanner.compact_week_levels(mut next_cps, now_ms, svc.check_saved_pairs)
+        svc.check_saved_pairs = false
         ingest.legacy_speeds.restore(mut next_cps, journal_idx, mut svc.ledger.legacy_speed_stamp)
         svc.ledger.checkpoints = next_cps
     }
@@ -1022,7 +1081,7 @@ priv fn scan_codex_logs(mut svc: AppService, codex_home: str, now_ms: i64) -> (u
     (scan_total, scan_cached)
 }
 
-priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_home: str, now_ms: i64) {
+priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_home: str, now_ms: i64) needs { std.sys.Clock } {
     let active_acct_hash = svc.pin_account.clone()
     let active_auth_hash = svc.pin_auth.clone()
     // Compare actual capture times. The latest observation can be in the logs.
@@ -1067,46 +1126,33 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
         }
     }
 
-    // Local log fallback when API windows are missing (always picks the NEWEST checkpoint timestamp).
-    let need_5h_fb: bool = codex_5h_pct.is_none()
-    let need_7d_fb: bool = codex_7d_pct.is_none()
-    let best_5h_ts: i64 = 0
-    let best_7d_ts: i64 = 0
-    let best_plan_ts: i64 = 0
-    let fb_5h: Option<f64> = .None
-    let fb_5h_reset: i64 = 0
-    let fb_7d: Option<f64> = .None
-    let fb_7d_reset: i64 = 0
-    let fb_plan: str = ""
     // Keep disabled providers' checkpoints for the next scan, but do not publish
     // a current window or a burn curve from them.
     let visible_count: u64 = if svc.config.codex_enabled { svc.ledger.checkpoints.len() } else { 0 }
     let visible_checkpoints: [ingest.checkpoint.FileCheckpoint] = svc.ledger.checkpoints.view_of()[0..visible_count]
     // Only the authenticated account may override the mixed-account pin guard.
-    let display_account = if active_acct_hash.is_some() { active_acct_hash.clone() }
-        else { local_meter_owner(visible_checkpoints, now_ms) }
-    let (lr5, lr7, lrt) = pick_latest_codex_fallback(visible_checkpoints, display_account)
-    if lr5.0.is_some() {
-        best_5h_ts = lr5.2
-        fb_5h = lr5.0
-        fb_5h_reset = lr5.1
-    }
-    if lr7.0.is_some() {
-        best_7d_ts = lr7.2
-        fb_7d = lr7.0
-        fb_7d_reset = lr7.1
-    }
-    if !lrt.0.is_empty() {
-        best_plan_ts = lrt.1
-        fb_plan = lrt.0
-    }
+    let local = if svc.info.local_codex || active_acct_hash.is_none() {
+        local_meter(visible_checkpoints, active_acct_hash, now_ms)
+    } else { LocalMeter {} }
+    let display_account = if active_acct_hash.is_some() { active_acct_hash.clone() } else { local.owner.clone() }
+    let (five, week, plan) = if svc.info.local_codex {
+        // A 5h-only file can still supply the plan when the weekly meter cannot.
+        let plan = if local.plan.is_empty() {
+            let (_, _, fallback) = pick_latest_codex_fallback(visible_checkpoints, display_account)
+            fallback
+        } else { (local.plan, local.week_ms) }
+        ((local.five_pct, local.five_reset, local.five_ms), (local.pct, local.reset_ms, local.week_ms), plan)
+    } else { pick_latest_codex_fallback(visible_checkpoints, display_account) }
+    let (fb_5h, fb_5h_reset, best_5h_ts) = five
+    let (fb_7d, fb_7d_reset, best_7d_ts) = week
+    let (fb_plan, best_plan_ts) = plan
 
     // Compare against last-good persisted API snapshot (if matching active credentials).
     let cache_valid: bool = !active_auth_hash.is_empty()
         && svc.ledger.cached_codex_auth_hash == active_auth_hash
         && svc.ledger.cached_codex_captured_ms > 0i64
 
-    if need_5h_fb || best_5h_ts > api_ms {
+    if codex_5h_pct.is_none() || best_5h_ts > api_ms {
         if cache_valid && svc.ledger.cached_codex_5h_pct.is_some() && svc.ledger.cached_codex_captured_ms >= best_5h_ts {
             readings.five_ms = svc.ledger.cached_codex_captured_ms
             codex_5h_pct = svc.ledger.cached_codex_5h_pct
@@ -1117,7 +1163,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
             codex_5h_reset = fb_5h_reset
         }
     }
-    if need_7d_fb || best_7d_ts > api_ms {
+    if codex_7d_pct.is_none() || best_7d_ts > api_ms {
         if cache_valid && svc.ledger.cached_codex_7d_pct.is_some() && svc.ledger.cached_codex_captured_ms >= best_7d_ts {
             readings.week_ms = svc.ledger.cached_codex_captured_ms
             codex_7d_pct = svc.ledger.cached_codex_7d_pct
@@ -1141,7 +1187,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
     if codex_7d_reset > 0 && codex_7d_reset <= now_ms { codex_7d_pct = .None }
     let sky_by_acct: Map<str, Vec<core.types.TimeInterval>> = Map.new()
     let active_sky_intervals: Vec<core.types.TimeInterval> = []
-    if svc.config.skydive_enabled {
+    if svc.config.skydive_enabled && !svc.info.local_codex {
         for prof in svc.ledger.skydive_profiles {
             if prof.owner_account is .Some(owner) {
                 let existing: Vec<core.types.TimeInterval> = sky_by_acct.get_cloned(owner) ?? []
@@ -1218,8 +1264,17 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
     }
 
     let (pin_key, pin_account) = pin_scope(active_acct_hash, visible_checkpoints, codex_home, codex_plan_raw, now_ms)
-    let weekly_usd = calibrate_week(mut codex_7d_view, readings.week_ms, visible_checkpoints,
-        pin_account, codex_plan_raw, svc.api_week.limits.view_of())
+    // The five-sample calibrator belongs to the regular build. Leave the
+    // direct ratio intact for offline fractional or unattributable meters.
+    let weekly_usd: Option<f64> = if svc.info.local_codex { .None } else {
+        calibrate_week(mut codex_7d_view, readings.week_ms, visible_checkpoints,
+            pin_account, codex_plan_raw, svc.api_week.limits.view_of())
+    }
+    if svc.info.local_codex && codex_7d_view.used_pct == 100.0 {
+        // No matching account fit means unknown capacity, even at zero balance.
+        codex_7d_view.est_full_c = .None
+        codex_7d_view.remaining_c = .Some(0.0)
+    }
     let business = core.types.is_business_plan(codex_plan_raw)
     readings.five_base = pin_prefix(visible_checkpoints, active_acct_hash, codex_5h_view, svc.pin_five_at, business)
     readings.week_base = pin_prefix(visible_checkpoints, active_acct_hash, codex_7d_view, svc.pin_week_at, business)
@@ -1238,6 +1293,9 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
         now_ms,
         active_reset_opt,
         sky_by_acct,
+        svc.chat_activity.view_of(),
+        svc.codex_only.view_of(),
+        svc.info.local_codex,
     )
     for i in 0..histories.len() {
         svc.ledger.checkpoints[i].history = std.mem.take(mut histories[i])
@@ -1250,13 +1308,17 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
     for ai in 0u64..est_take {
         let best: core.account_estimate.AccountPlanSummary = account_summaries[ai].clone()
         let est: core.account_estimate.PlanEstimate = best.estimate
-        // A single local account can own a pin even without a live API login.
-        // Match the full hash, plan and window, never a short display label.
-        if !pin_account.is_empty() && best.account_key == pin_account &&
+        // Automatic replay follows the owner of the displayed meter. A manual
+        // pin still requires a single unambiguous account across its interval.
+        let pin_owner = !pin_account.is_empty() && best.account_key == pin_account
+        if (pin_owner || best.current) &&
             best.plan == core.account_estimate.normalize_plan(codex_plan_raw) &&
             !est.weeks.is_empty() && est.weeks[0].active &&
             core.types.abs_diff_i64(est.weeks[0].end_ms, codex_7d_view.resets_at_ms) <= 10_000 {
-            api.readings.group = .Some(ai)
+            if pin_owner { api.readings.group = .Some(ai) }
+            if est.weeks[0].shared is .Some(fit) {
+                apply_shared_week(mut codex_7d_view, fit, est.weeks[0].pct)
+            }
             // Keep the eligible live trend point in sync without feeding it to closed-week learning.
             if weekly_usd.is_some() && est.weeks[0].estimate_c.is_some() {
                 est.weeks[0].estimate_c = codex_7d_view.est_full_c
@@ -1534,8 +1596,7 @@ priv fn convert_claude_local(s: ingest.claude_scanner.ClaudeLocalSummary) -> app
     }
 }
 
-/// Format a strictly non-secret live telemetry summary for `--dump-live-summary`.
-pub fn format_live_summary(s: app.state.AppSnapshot) -> str {
+priv fn format_codex_summary(s: app.state.AppSnapshot) -> str {
     let codex_tokens = 0u64
     let fast_tokens = 0u64
     let fast_c = 0.0
@@ -1550,13 +1611,18 @@ pub fn format_live_summary(s: app.state.AppSnapshot) -> str {
     let mean_s: str = match s.codex_estimate.mean_c { .Some(v) => "${v.to_i64()}", .None => "none" }
     let med_s: str = match s.codex_estimate.median_c { .Some(v) => "${v.to_i64()}", .None => "none" }
     let p75_s: str = match s.codex_estimate.optimistic_p75_c { .Some(v) => "${v.to_i64()}", .None => "none" }
-    let cl_5h_c: u64 = (s.claude_local.window_5h.cost_usd * 100.0).to_u64()
-    let cl_7d_c: u64 = (s.claude_local.window_7d.cost_usd * 100.0).to_u64()
     let est_list: str = ""
     for i in 0..s.codex_estimates.len() {
         if i > 0 { est_list.push(",") }
         est_list.push("${s.codex_estimates[i].primary_model}:${s.codex_estimates[i].valid_cycle_count}/${s.codex_estimates[i].points.len()}")
     }
+    "codex files=${s.scan_files_total} cached=${s.scan_files_cached} scan_ms=${s.last_scan_ms} plan=${s.codex_plan_key} 7d_pct=${s.codex_7d.used_pct.to_i64()} 7d_used_c=${s.codex_7d.used_c.to_i64()} 7d_codex_tok=$codex_tokens 7d_fast_tok=$fast_tokens 7d_fast_c=$fast_c 7d_full_c=$full_c 7d_models=${s.codex_7d.models.len()} valid_cycles=${s.codex_estimate.valid_cycle_count} mean_c=${mean_s} med_c=${med_s} p75_c=${p75_s} trend_pts=${s.codex_estimate.points.len()} estimates_n=${s.codex_estimates.len()} est=[${est_list}]"
+}
+
+/// Format a strictly non-secret live telemetry summary for `--dump-live-summary`.
+pub fn format_live_summary(s: app.state.AppSnapshot) -> str {
+    let cl_5h_c: u64 = (s.claude_local.window_5h.cost_usd * 100.0).to_u64()
+    let cl_7d_c: u64 = (s.claude_local.window_7d.cost_usd * 100.0).to_u64()
     let ag_g5_usd: str = "none"
     let ag_g7_usd: str = "none"
     for r in s.antigravity.rows {
@@ -1574,7 +1640,30 @@ pub fn format_live_summary(s: app.state.AppSnapshot) -> str {
             }
         }
     }
-    "codex files=${s.scan_files_total} cached=${s.scan_files_cached} scan_ms=${s.last_scan_ms} plan=${s.codex_plan_key} 7d_pct=${s.codex_7d.used_pct.to_i64()} 7d_used_c=${s.codex_7d.used_c.to_i64()} 7d_codex_tok=$codex_tokens 7d_fast_tok=$fast_tokens 7d_fast_c=$fast_c 7d_full_c=$full_c 7d_models=${s.codex_7d.models.len()} valid_cycles=${s.codex_estimate.valid_cycle_count} mean_c=${mean_s} med_c=${med_s} p75_c=${p75_s} trend_pts=${s.codex_estimate.points.len()} estimates_n=${s.codex_estimates.len()} est=[${est_list}] | claude plan=${s.claude_plan_display} src=${s.claude_source} local_files=${s.claude_local.files_total} 5h_tok=${s.claude_local.window_5h.total_tokens} 5h_usd_cents=${cl_5h_c} 7d_tok=${s.claude_local.window_7d.total_tokens} 7d_usd_cents=${cl_7d_c} | ag connected=${s.antigravity.connected} src=${s.antigravity.source_kind} status=${s.antigravity.status_code} plan=${s.antigravity.plan_name} acct=${s.antigravity.account_label} groups=${s.antigravity.rows.len()} g5_usd=${ag_g5_usd} g7_usd=${ag_g7_usd}"
+    "${format_codex_summary(s)} | claude plan=${s.claude_plan_display} src=${s.claude_source} local_files=${s.claude_local.files_total} 5h_tok=${s.claude_local.window_5h.total_tokens} 5h_usd_cents=${cl_5h_c} 7d_tok=${s.claude_local.window_7d.total_tokens} 7d_usd_cents=${cl_7d_c} | ag connected=${s.antigravity.connected} src=${s.antigravity.source_kind} status=${s.antigravity.status_code} plan=${s.antigravity.plan_name} acct=${s.antigravity.account_label} groups=${s.antigravity.rows.len()} g5_usd=${ag_g5_usd} g7_usd=${ag_g7_usd}"
+}
+
+/// Offline calibration report. Keep identifiers, catalog rows and paths out of the output.
+pub fn format_local_summary(s: app.state.AppSnapshot, api: app.state.ApiView) -> str {
+    let remaining = match s.codex_7d.remaining_c { .Some(v) => "$v", .None => "none" }
+    let out = "${format_codex_summary(s)}\n7d_remaining_c=$remaining\n"
+    for i in 0..s.codex_estimates.len() {
+        let est = s.codex_estimates[i]
+        if i >= api.groups.len() || est.points.len() != api.groups[i].weeks.len() { continue }
+        for j in 0..est.points.len() {
+            let w = est.points[j]
+            let full = match w.estimate_c { .Some(x) => "$x", .None => "none" }
+            let method = if api.groups[i].weeks[j].shared is .Some(fit) {
+                let kind = if fit.confirmed { "confirmed" } else { "shared" }
+                let candidate = match fit.median_c { .Some(x) => "$x", .None => "none" }
+                let segment = if fit.segment_from > 0 { " segment_from_pct=${fit.segment_from}" } else { "" }
+                "$kind crossings=${fit.points} median_candidate_c=$candidate$segment"
+            } else { "local" }
+            let learned = !w.is_active && w.exclude_reason.is_empty()
+            out.push("week start_ms=${w.start_ms} end_ms=${w.end_ms} date=${w.date_label} group=$i plan=${est.plan_key} model=${est.primary_model} pct=${w.pct} local_c=${w.used_c} full_c=$full method=$method learned=$learned unknown_speed=${w.unknown_speed}\n")
+        }
+    }
+    out
 }
 
 /// Pick the newest local-log Codex 5h/7d rate-limit observation and plan across checkpoints.

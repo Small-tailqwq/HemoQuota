@@ -1,0 +1,23 @@
+namespace ingest.chat_activity
+
+/// The desktop catalog gives us two observations per thread, never a duration
+/// or a charge. Only account hashes and timestamps survive this read.
+pub fn read(home: str) -> Vec<core.cycles.ChatActivity> needs { std.sys.Fs, hemoquota.ffi.SqliteRo } {
+    let path = std.path.join(std.path.join(home, "sqlite"), "codex.db")
+    if !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let .Some(text) = hemoquota.ffi.SqliteRo.chat_activity(path) else { return [] }
+    let rows: Vec<core.cycles.ChatActivity> = []
+    let accounts: Map<str, str> = Map.new()
+    for line in text.lines() {
+        let fields = line.split("\t")
+        if fields.len() != 3 || fields[0].is_empty() { continue }
+        let .Some(created) = (try std.num.parse_i64(fields[1])).ok() else { continue }
+        let .Some(updated) = (try std.num.parse_i64(fields[2])).ok() else { continue }
+        if !accounts.contains(fields[0]) {
+            accounts.insert(fields[0].clone(), ingest.codex_scanner.hash_creator_account(fields[0]))
+        }
+        let .Some(owner) = accounts.get_cloned(fields[0]) else { continue }
+        rows.push(core.cycles.ChatActivity { owner, created, updated })
+    }
+    rows
+}

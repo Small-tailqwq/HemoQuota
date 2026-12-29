@@ -2,6 +2,11 @@ namespace ingest.tests
 
 /// Mock multi-batch `SqliteRo` layer returning >2,048 rows across 2 batches to verify loop-drain.
 priv layer MultiBatchSqliteRo: hemoquota.ffi.SqliteRo {
+    fn chat_activity(db_path: str) -> Option<str> {
+        let _ = db_path
+        .None
+    }
+
     fn poll_speed_tags(db_path: str, after_id: i64, max_rows: u32) -> hemoquota.ffi.SpeedTagBatch {
         let _ = db_path
         let limit: i64 = max_rows.to_i64()
@@ -210,6 +215,46 @@ test "ingest: strict extract_token_vector rejects negative/float/string and acce
     assert cp.live_7d_reset_ms == 1_798_000_000_000
 }
 
+test "ingest: applied tier follows its thread, model and time but never defeats an explicit or conflicting tag" {
+    let cp = ingest.checkpoint.FileCheckpoint { source_id: "codex:a", ..ingest.checkpoint.FileCheckpoint {} }
+    let ids = core.accounting.IdentityIndex.new(0)
+    let journal = ingest.speed_journal.SpeedJournal {}
+    let idx = journal.build_index()
+    for line in [
+        r#"{"type":"session_meta","payload":{"id":"a","model":"m"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}"#,
+        r#"{"type":"event_msg","timestamp":"2026-12-01T01:00:01Z","payload":{"type":"thread_settings_applied","thread_id":"a","thread_settings":{"model":"m","service_tier":"priority"}}}"#,
+        r#"{"type":"event_msg","timestamp":"2026-12-01T01:00:01Z","payload":{"type":"thread_settings_applied","thread_id":"b","thread_settings":{"model":"m","service_tier":"standard"}}}"#,
+    ] {
+        let _ = ingest.codex_scanner.scan_codex_line(mut cp, std.bytes.of_str(line).view_of(), 0, mut ids, idx, 0)
+    }
+    let packed = store.snapshot.encode_ledger(store.snapshot.PersistedLedger {
+        checkpoints: [move cp], ..store.snapshot.PersistedLedger {}
+    })
+    let .Some(reloaded) = store.snapshot.decode_ledger(packed.view_of()) else { assert false; return }
+    let saved = reloaded.checkpoints[0].clone()
+    let offset = 0u64
+    for (second, turn, model, tier, expected) in [
+        ("00", "t", "m", "", core.types.CodexSpeed.Unknown),
+        ("02", "t", "m", "", .Fast),
+        ("03", "t", "m", "standard", .Standard),
+        ("04", "u", "m", "", .Unknown),
+        ("05", "t", "other", "", .Unknown),
+    ] {
+        let line = "{\"type\":\"token_usage_record\",\"timestamp\":\"2026-12-01T01:00:${second}Z\",\"payload\":{\"thread_id\":\"a\",\"turn_id\":\"$turn\",\"model\":\"$model\",\"response_id\":\"r$second\",\"service_tier\":\"$tier\",\"usage\":{\"output_tokens\":1}}}"
+        offset += line.len()
+        assert ingest.codex_scanner.scan_codex_line(mut saved, std.bytes.of_str(line).view_of(), offset, mut ids, idx, 0)
+        assert saved.history.usage[saved.history.usage.len() - 1].speed == expected
+    }
+    journal.entries.push(ingest.speed_journal.SpeedTurnEntry { thread_id: "a", turn_id: "t", speed: .Standard })
+    assert saved.inferred(1) && !saved.inferred(2)
+    saved.reconcile_speeds(journal.build_index())
+    assert saved.history.usage[1].speed == .Standard && !saved.inferred(1)
+    journal.entries[0].conflicted = true
+    saved.reconcile_speeds(journal.build_index())
+    assert saved.history.usage[1].speed == .Unknown && saved.history.usage[2].speed == .Standard
+}
+
 test "ingest: zstd archive roundtrip parses once and skips unchanged" {
     provide { std.sys.MemFs } {
         let p: str = "/codex/archived_sessions/rollout-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl.zst"
@@ -241,6 +286,91 @@ test "ingest: zstd archive roundtrip parses once and skips unchanged" {
             1_797_760_100_000,
         )?
         assert o2.skipped_unchanged
+    }
+}
+
+test "ingest: a delayed pair cannot replace the newer short window on a fresh scan or ledger reload" {
+    provide { std.sys.MemFs } {
+        let path = "/paired.jsonl"
+        let begin = 1_800_000_000_000i64 - core.cycles.WEEK_MS
+        let meta = r#"{"type":"session_meta","payload":{"id":"test","creator_account_id":"fixture","account_scoped":true}}"#
+        let live = r#"{"type":"event_msg","timestamp":"2027-01-08T08:00:01Z","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":12,"resets_at":1799412200},"secondary":{"window_minutes":10080,"used_percent":8,"resets_at":1800000000}}}}"#
+        let late = r#"{"type":"event_msg","timestamp":"2027-01-08T08:00:10Z","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":85,"resets_at":1799395800},"secondary":{"window_minutes":10080,"used_percent":40,"resets_at":1799568000}}}}"#
+        std.sys.Fs.write(path, std.bytes.of_str("$meta\n$live\n$late\n"))?
+        let ids = core.accounting.IdentityIndex.new(0)
+        let journal = ingest.speed_journal.SpeedJournalIndex.empty()
+        let scan = ingest.codex_scanner.scan_codex_file(path, "test", .None, mut ids, journal, begin + 20000)?
+        let cp = std.mem.take(mut scan.checkpoint)
+        assert cp.live_7d_pct == .Some(40.0)
+        assert cp.live_5h_pct == .Some(12.0) && cp.live_5h_ts_ms == begin + 1000
+        // Simulate a saved checkpoint that accepted both delayed readings.
+        cp.live_5h_pct = .Some(85.0)
+        cp.live_5h_ts_ms = cp.live_7d_ts_ms
+        cp.live_5h_reset_ms = 1_799_395_800_000
+        let files: Vec<ingest.checkpoint.FileCheckpoint> = [move cp]
+        ingest.codex_scanner.compact_week_levels(mut files, begin + 20000, true)
+        assert files[0].live_5h_pct == .Some(12.0) && files[0].live_5h_ts_ms == begin + 1000
+        assert files[0].live_5h_reset_ms == 1_799_412_200_000
+    }
+}
+
+test "ingest: recover a stored plateau split by a parallel file without recounting usage" {
+    provide { std.sys.MemFs } {
+        let path = "/plateau.jsonl"
+        let reset = 1_800_000_000_000i64
+        let begin = reset - core.cycles.WEEK_MS
+        let meta = r#"{"type":"session_meta","payload":{"id":"test","creator_account_id":"fixture","account_scoped":true,"model":"gpt-6.3-astra"}}"#
+        let text = "$meta\n"
+        for second in ["01", "02", "07"] {
+            text.push("{\"type\":\"event_msg\",\"timestamp\":\"2027-01-08T08:00:${second}Z\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"plan_type\":\"pro100\",\"primary\":{\"window_minutes\":10080,\"used_percent\":97,\"resets_at\":1800000000}}}}\n")
+        }
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        let ids = core.accounting.IdentityIndex.new(0)
+        let journal = ingest.speed_journal.SpeedJournalIndex.empty()
+        let scan = ingest.codex_scanner.scan_codex_file(path, "test", .None, mut ids, journal, reset + 1)?
+        let file = std.mem.take(mut scan.checkpoint)
+        let peer = ingest.checkpoint.FileCheckpoint {}
+        peer.history.account_hash = file.history.account_hash.clone()
+        core.cycles.observe_week(mut peer.history, "codex", 10080, reset / 1000, 98.0, "pro100", begin + 3000)
+        for cached in [false, true] {
+            if cached {
+                // A legacy first/last summary lost the reading at +2 seconds.
+                file.history.limits = []
+                for s in [1i64, 2, 7] {
+                    core.cycles.observe_week(mut file.history, "codex", 10080, reset / 1000, 97.0, "pro100", begin + s * 1000)
+                }
+                assert file.history.limits.len() == 1
+            }
+            let files: Vec<ingest.checkpoint.FileCheckpoint> = [file.clone(), peer.clone()]
+            for _ in 0u64..2 {
+                ingest.codex_scanner.compact_week_levels(mut files, reset + 1, false)
+                let levels = files[0].history.limits
+                assert levels.len() == 2
+                assert levels[0].last_ms == begin + 2000 && levels[0].count == 2
+                assert levels[1].first_ms == begin + 7000 && levels[1].count == 1
+                assert files[0].history.usage.is_empty()
+            }
+        }
+    }
+}
+
+test "ingest: an early meter observation cannot consume the first timestamp inside a week" {
+    provide { std.sys.MemFs } {
+        let cp = ingest.checkpoint.FileCheckpoint {}
+        let reset = 1_800_000_000_000i64
+        let begin = reset - core.cycles.WEEK_MS
+        core.cycles.observe_week(mut cp.history, "codex", 10080, reset / 1000, 0.0, "pro100", begin - 1)
+        core.cycles.observe_week(mut cp.history, "codex", 10080, reset / 1000, 0.0, "pro100", begin)
+        let last = cp.history.limits[0].clone()
+        last.first_ms = begin + 89000
+        last.last_ms = last.first_ms
+        last.count = 1
+        cp.history.limits.push(move last)
+        let files: Vec<ingest.checkpoint.FileCheckpoint> = [move cp]
+        ingest.codex_scanner.compact_week_levels(mut files, reset + 1, false)
+        let levels = files[0].history.limits
+        assert levels.len() == 2 && levels[0].first_ms == begin - 1
+        assert levels[1].first_ms == begin && levels[1].last_ms == begin + 89000
     }
 }
 

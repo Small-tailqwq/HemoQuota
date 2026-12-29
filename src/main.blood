@@ -21,6 +21,8 @@ priv struct CliOpts {
     headless_path: str = ""
     bench_scan_dir: str = ""
     dump_live_summary: bool = false
+    local_codex: bool = false
+    codex_only: Vec<core.types.TimeInterval> = []
     width_px: f32 = 0.0
     height_px: f32 = 0.0
     frames: u64 = 2u64
@@ -77,6 +79,21 @@ priv fn parse_cli_args() -> CliOpts needs { std.sys.Env } {
         if a == "--bench-scan" && i + 1u64 < args.len() {
             opts.bench_scan_dir = args[i + 1u64].clone()
             i += 2u64
+            continue
+        }
+        if a == "--local-codex" {
+            opts.local_codex = true
+            i += 1u64
+            continue
+        }
+        if a == "--codex-only" {
+            if i + 2 >= args.len() { opts.show_help = true; return opts }
+            let begin = ingest.codex_scanner.parse_rfc3339_ms(args[i + 1]) ?? 0
+            let end = ingest.codex_scanner.parse_rfc3339_ms(args[i + 2]) ?? 0
+            if begin <= 0 || end <= begin { opts.show_help = true; return opts }
+            opts.local_codex = true
+            opts.codex_only.push(core.types.TimeInterval { start_ms: begin, end_ms: end })
+            i += 3u64
             continue
         }
         if a == "--dump-live-summary" {
@@ -166,6 +183,8 @@ priv fn print_usage(version_only: bool) -> u8 needs { std.sys.Stdio } {
         text.push("  --demo [--demo-pins|--demo-live-pins] [--demo-usd] [--demo-ag-3p]   Use sample data only\n")
         text.push("  --headless-render FILE.png       Render a demo view with --width, --height, --frames\n")
         text.push("  --bench-scan DIRECTORY           Benchmark a Codex log directory without saving\n")
+        text.push("  --local-codex                   Use only local Codex logs and ledger, without network polling\n")
+        text.push("  --codex-only FROM TO            Confirm a Codex-only interval (RFC 3339, repeatable, implies --local-codex)\n")
         text.push("  --dump-live-summary              Refresh real usage and print a diagnostic summary\n")
     }
     try {
@@ -176,11 +195,20 @@ priv fn print_usage(version_only: bool) -> u8 needs { std.sys.Stdio } {
 
 priv fn build_demo_state(opts: CliOpts, headless: bool) -> hemoquota.ui.UiState {
     let snap = app.state.demo_snapshot(opts.lang)
+    if opts.local_codex {
+        snap.codex_source = .LocalLog
+        snap.codex_reset_credits = app.state.ResetCreditsView {}
+        snap.codex_7d.used_pct = snap.codex_7d.net_pct
+        snap.codex_7d.sky_share_pct = .None
+        snap.codex_7d.sky_seconds = 0.0
+        snap.codex_estimate.skydive_adjusted = false
+    }
     if opts.demo_ag_3p {
         snap.config.antigravity_show_third_party = true
     }
     let st = hemoquota.ui.UiState.from_snapshot(move snap, false)
     st.headless = headless
+    st.info.local_codex = opts.local_codex
     st.usd = opts.demo_usd
     if opts.demo_pins {
         st.pin_action(.Start)
@@ -271,18 +299,28 @@ priv fn forecast_summary(f: core.forecast.Forecast) -> str {
     "full_cents=$full left_cents=$left eta_ms=$eta"
 }
 
-priv fn run_dump_live_summary() -> u8 needs {
+priv fn init_service(opts: CliOpts) -> app.service.AppService needs { std.sys.Env, std.sys.Fs } {
+    let svc = app.service.AppService.init()
+    if opts.local_codex {
+        svc.info.local_codex = true
+        svc.codex_only = opts.codex_only.clone()
+        svc.ledger.last_snapshot = .None
+    }
+    svc
+}
+
+priv fn run_dump_live_summary(opts: CliOpts) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Stdio,
-    hemoquota.ffi.MacSys,
-    hemoquota.ffi.HttpClient,
-    hemoquota.ffi.SqliteRo,
+    RefreshSource,
 } {
-    let svc = app.service.AppService.init()
-    let snap = svc.refresh(false, now_wall_ms())
-    let line = "${app.service.format_live_summary(snap)} | claude_status=${snap.claude_status_text} | claude5h ${forecast_summary(svc.info.short)} | claude7d ${forecast_summary(svc.info.week)}\n"
+    let svc = init_service(opts)
+    let snap = RefreshSource.read(mut svc, false, now_wall_ms(), std.sys.Env.snapshot())
+    let line = if opts.local_codex { app.service.format_local_summary(snap, svc.api) } else {
+        "${app.service.format_live_summary(snap)} | claude_status=${snap.claude_status_text} | claude5h ${forecast_summary(svc.info.short)} | claude7d ${forecast_summary(svc.info.week)}\n"
+    }
     try {
         std.sys.Stdio.write_out(line)?
         0u8
@@ -387,8 +425,7 @@ priv fn bg_worker_loop(
     std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
-    hemoquota.ffi.MacSys,
-    hemoquota.ffi.HttpClient,
+    RefreshSource,
     hemoquota.ffi.SqliteRo,
 } {
     let .Ok(svc) = boot.try_recv() else { return }
@@ -419,7 +456,7 @@ priv fn bg_worker_loop(
             .ResetCache => { svc.reset_cache(); true }
         }
         let snap = if local_pins { svc.refresh_local_pins(now_wall_ms()) }
-            else { svc.refresh(manual, now_wall_ms()) }
+            else { RefreshSource.read(mut svc, manual, now_wall_ms(), std.sys.Env.snapshot()) }
         // Local measurements have unsaved index changes. Keep them in memory
         // until a full refresh writes a matching ledger generation.
         parked = if local_pins { std.ReadMap.empty() }
@@ -508,11 +545,10 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     hemoquota.ffi.TraySys,
     hemoquota.ffi.PinWatch,
     hemoquota.ffi.UiWake,
-    hemoquota.ffi.MacSys,
-    hemoquota.ffi.HttpClient,
+    RefreshSource,
     hemoquota.ffi.SqliteRo,
 } {
-    let boot_svc = app.service.AppService.init()
+    let boot_svc = init_service(opts)
     if opts.lang_explicit || (std.os.macos() && !(std.sys.Fs.exists(boot_svc.config_path) ?? true)) {
         let next_cfg = app.state.AppConfig { lang: opts.lang, ..boot_svc.config }
         boot_svc.update_config(next_cfg)
@@ -520,6 +556,7 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     let init_snap = boot_svc.cached_snapshot(now_wall_ms())
     init_snap.refreshing = true
     let st = hemoquota.ui.UiState.from_snapshot(move init_snap, false)
+    st.info.local_codex = opts.local_codex
     let pin_path = std.path.join(store.config.app_data_dir(), "codex-pins.json")
     st.pins = store.pins.load(pin_path)
     st.pin_five = st.pins.five.started() && !st.pins.week.started()
@@ -672,6 +709,50 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     0u8
 }
 
+/// The offline entry has no HTTP capability, even on a manual refresh.
+/// A worker receives a fixed environment because the host Env is not shareable.
+pub shareable service RefreshSource {
+    fn read(mut svc: app.service.AppService, manual: bool, at: i64, move env: std.sys.EnvMap) -> app.state.AppSnapshot
+}
+
+priv layer Providers: RefreshSource needs {
+    std.sys.Fs, std.sys.Clock, hemoquota.ffi.MacSys, hemoquota.ffi.HttpClient, hemoquota.ffi.SqliteRo,
+} {
+    fn read(mut svc: app.service.AppService, manual: bool, at: i64, move env: std.sys.EnvMap) -> app.state.AppSnapshot {
+        provide { std.sys.Env.Fixed(move env) } { svc.refresh(manual, at) }
+    }
+}
+
+pub fn run(offline: bool) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost,
+    hemoquota.ffi.TraySys, hemoquota.ffi.PinWatch, hemoquota.ffi.UiWake, hemoquota.ffi.MacSys,
+    hemoquota.ffi.SqliteRo, RefreshSource,
+} {
+    let opts = parse_cli_args()
+    if offline {
+        opts.local_codex = true
+        opts.view_explicit = true
+    }
+    let language = hemoquota.ffi.default_language()
+    if !opts.lang_explicit { opts.lang = language }
+    if opts.show_help || opts.show_version {
+        print_usage(opts.show_version)
+    } else if !opts.bench_scan_dir.is_empty() {
+        run_bench_scan(opts.bench_scan_dir)
+    } else if opts.dump_live_summary {
+        run_dump_live_summary(opts)
+    } else if !opts.headless_path.is_empty() {
+        run_headless(opts)
+    } else if opts.demo {
+        run_live_demo(opts)
+    } else {
+        let env_snap = std.sys.Env.snapshot()
+        provide { std.sys.Env.Fixed(move env_snap) } {
+            run_live_service(opts)
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -685,25 +766,8 @@ pub fn main() -> u8 {
         hemoquota.ffi.WinHttpClient,
         hemoquota.ffi.WinSqliteSys,
         hemoquota.ffi.WinSqliteRo,
+        Providers,
     } {
-        let opts = parse_cli_args()
-        let language = hemoquota.ffi.default_language()
-        if !opts.lang_explicit { opts.lang = language }
-        if opts.show_help || opts.show_version {
-            print_usage(opts.show_version)
-        } else if !opts.bench_scan_dir.is_empty() {
-            run_bench_scan(opts.bench_scan_dir)
-        } else if opts.dump_live_summary {
-            run_dump_live_summary()
-        } else if !opts.headless_path.is_empty() {
-            run_headless(opts)
-        } else if opts.demo {
-            run_live_demo(opts)
-        } else {
-            let env_snap = std.sys.Env.snapshot()
-            provide { std.sys.Env.Fixed(move env_snap) } {
-                run_live_service(opts)
-            }
-        }
+        run(false)
     }
 }
