@@ -74,7 +74,10 @@ priv fn draw_header(s: UiState, mut v: ui.View<UiMsg>) {
             blood_drop_emblem(mut v, "logo_drop", 22.0)
             v.col("brand_txt", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
                 v.text("app_name", "HemoQuota", title_st)
-                let subtitle = if s.snap.is_demo {
+                let subtitle = if s.info.local_codex {
+                    if s.snap.is_demo { t(lang, "Codex 本机回算 · 演示", "Offline Codex · Demo") }
+                    else { t(lang, "Codex 本机回算 · 离线", "Offline Codex usage") }
+                } else if s.snap.is_demo {
                     t(lang, "Codex · Claude · Antigravity 周期监控 · 演示", "Quota & Credits · Demo")
                 } else {
                     t(lang, "Codex · Claude · Antigravity 额度周期监控", "Quota & Credits")
@@ -156,7 +159,7 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
 
     let amounts = codex_amounts(s, win, true)
     let history = amounts.reference.is_some()
-    let approx_mark = if history || amounts.pinned || win.approximate || (!s.usd && win.unknown_speed) { "≈" } else { "" }
+    let approx_mark = estimate_mark(amounts, win, s.usd)
     let rem_c_str = match amounts.left {
         .Some(rc) => "${approx_mark}${codex_total(rc, s.usd, lang)}"
         .None => t(lang, "校准中", "Learning")
@@ -213,7 +216,7 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
                     v.text("v", rem_c_str, mono_lg_st)
                 }
                 v.row("r_used", ui.Box { align: .Center }) { mut v =>
-                    v.text("k", if amounts.pinned || amounts.tracking { t(lang, "本地 / 估算满额", "Local / Est. full") } else if history { t(lang, "已用 / 历史参考", "Used / History") } else { t(lang, "已用 / 估算满额", "Used / Est. Full") }, quiet_st)
+                    v.text("k", if history { t(lang, "已用 / 历史参考", "Used / History") } else { t(lang, "已用 / 估算满额", "Used / Est. full") }, quiet_st)
                     v.space()
                     v.text("v", "$used_str / $full_c_str", mono_sm_st)
                 }
@@ -269,7 +272,7 @@ priv fn draw_codex_ring_card(
     if !win.active {
         v.col(key, ui.Box { w: .Fill, gap: 7.0, style: card_st }) { mut v =>
             v.text("lbl", title, head_st)
-            v.text("none", t(lang, "暂无官方数据", "No quota data"), quiet_st)
+            v.text("none", t(lang, "暂无额度数据", "No quota data"), quiet_st)
         }
         return
     }
@@ -293,7 +296,7 @@ priv fn draw_codex_ring_card(
             .Some(fc) => codex_amount(fc, s.usd)
             .None => "--"
         }
-        let approx_mark = if amounts.reference.is_some() || amounts.pinned || win.approximate || (!s.usd && win.unknown_speed) { "≈" } else { "" }
+        let approx_mark = estimate_mark(amounts, win, s.usd)
 
         v.col("metrics", ui.Box { gap: 2.5 }) { mut v =>
             v.row("c_rem_row", ui.Box { align: .Center }) { mut v =>
@@ -302,7 +305,7 @@ priv fn draw_codex_ring_card(
                 v.text("v", "${approx_mark}${rem_c_str}", mono_md_st)
             }
             v.row("c_used_row", ui.Box { align: .Center }) { mut v =>
-                v.text("k", if amounts.pinned || amounts.tracking { t(lang, "本地 / 满额", "Local / Full") } else if amounts.reference.is_some() { t(lang, "已用 / 历史", "Used / Hist") } else { t(lang, "已用 / 估算", "Used / Est") }, quiet_st)
+                v.text("k", if amounts.reference.is_some() { t(lang, "已用 / 历史", "Used / Hist") } else { t(lang, "已用 / 估算", "Used / Est.") }, quiet_st)
                 v.space()
                 v.text("v", "${codex_amount(amounts.used, s.usd)} / ${full_c_str}", mono_sm_st)
             }
@@ -431,6 +434,7 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
     }
     // Project only a display copy. The learner and packed ledger stay in credits.
     let est = base_est.clone()
+    let has_series = sel_idx < s.api.groups.len() && s.api.groups[sel_idx].weeks.len() == est.points.len()
     if s.usd {
         est.baseline_diff_pct = .None
         est.current_index = .None
@@ -438,7 +442,7 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
         est.median_c = .None
         est.optimistic_p75_c = .None
         est.volatile = false
-        if sel_idx < s.api.groups.len() && s.api.groups[sel_idx].weeks.len() == est.points.len() {
+        if has_series {
             let series = s.api.groups[sel_idx]
             est.mean_c = series.mean
             est.median_c = series.median
@@ -538,6 +542,7 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
         let active_date: str = ""
         let active_lbl: str = ""
         for pt in est.points {
+            if !pt.is_active && !pt.exclude_reason.is_empty() { continue }
             let v_idx: f32 = match pt.allowance_index {
                 .Some(ix) => ix.to_f32()
                 .None => match (pt.estimate_c, est.mean_c) {
@@ -631,7 +636,12 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                 }
             } else {
                 let empty_note_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), color: .Some(c_faint()) })
-                v.text("empty_note", t(lang, "暂无有效周期样本 · 净消耗达 30% 后自动学习", "No valid cycle samples · auto-learns at ≥30% net usage"), empty_note_st)
+                let note = if est.valid_cycle_count == 1 {
+                    t(lang, "累计两期有效记录后显示趋势", "Trend available after two eligible cycles")
+                } else if !est.points.is_empty() && est.points[est.points.len() - 1].exclude_reason == "分段估算" {
+                    t(lang, "分段周期不计入历史均值", "Split cycles are excluded from the mean")
+                } else { t(lang, "仅统计净消耗达 30% 的有效已结束周期", "Eligible closed cycles need ≥30% net usage") }
+                v.text("empty_note", note, empty_note_st)
             }
         }
 
@@ -649,31 +659,36 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                 v.grid("tbl_hdr", ui.Box { gap: 4.0, style: tbl_hdr_st }, tbl_cols) { mut v =>
                     v.text("h0", t(lang, "起始日", "Start"), faint_st)
                     v.text("h1", t(lang, "净已用", "Net %"), faint_st)
-                    v.text("h2", if s.usd { t(lang, "已用美元", "USD") } else { t(lang, "已用 C 点", "Credits used") }, faint_st)
-                    v.text("h3", t(lang, "推算满额", "Est Full"), faint_st)
+                    v.text("h2", if s.usd { t(lang, "已用美元", "USD used") } else { t(lang, "已用 C 点", "Credits used") }, faint_st)
+                    v.text("h3", t(lang, "估算满额", "Est. full"), faint_st)
                     v.text("h4", t(lang, "状态", "Status"), faint_st)
                 }
                 v.rect("tbl_div", ui.Box { h: .Fixed(1.0), style: div_st })
                 let total_pts = est.points.len()
                 let show_n: u64 = if total_pts > 6u64 { 6u64 } else { total_pts }
                 for ri in 0u64..show_n {
-                    let pt = est.points[total_pts - 1u64 - ri]
+                    let idx = total_pts - 1 - ri
+                    let pt = est.points[idx]
                     let historical = pt.is_active && amount.reference == .Some(sel_idx)
-                    let current = matched_group && core.types.abs_diff_i64(pt.end_ms, s.snap.codex_7d.resets_at_ms) <= 10_000
-                    let show_full = if pt.is_active && (historical || current && amount.reference.is_none()) { amount.full } else { pt.estimate_c }
+                    let current = pt.is_active && matched_group && core.types.abs_diff_i64(pt.end_ms, s.snap.codex_7d.resets_at_ms) <= 10_000
+                    let show_full = if historical || (current && amount.reference.is_none()) { amount.full } else { pt.estimate_c }
                     let est_str = match show_full {
                         .Some(ec) => codex_amount(ec, s.usd)
                         .None => "—"
                     }
-                    let status_txt = if current && pt.is_active && amount.pinned {
+                    let status_txt = if !pt.is_active {
+                        label_cycle_reason(lang, pt.exclude_reason)
+                    } else if current && amount.pinned {
                         if amount.tracking { t(lang, "实时估算", "Live") } else { t(lang, "已锁定", "Locked") }
                     } else if historical {
                         t(lang, "历史参考", "History")
-                    } else if pt.is_active {
-                        t(lang, "● 进行中", "● Active")
-                    } else {
-                        label_cycle_reason(lang, pt.exclude_reason)
-                    }
+                    } else if !s.usd && has_series && !(current && amount.tracking) &&
+                        s.api.groups[sel_idx].weeks[idx].shared is .Some(f) {
+                        if show_full.is_none() { t(lang, "待校准", "Pending") }
+                        else if f.segment_from > 0 { label_cycle_reason(lang, "分段估算") }
+                        else if f.confirmed { t(lang, "区间校准", "Calibrated") }
+                        else { t(lang, "混用估算", "Shared est.") }
+                    } else { t(lang, "● 进行中", "● Active") }
                     let st_col = if pt.is_active {
                         c_pulse()
                     } else if pt.exclude_reason.is_empty() {
@@ -1241,7 +1256,8 @@ priv fn draw_footer(s: UiState, mut v: ui.View<UiMsg>) {
         "日志扫描 ${s.snap.last_scan_ms}ms (${s.snap.scan_files_cached}/${s.snap.scan_files_total} 缓存)",
         "Scan ${s.snap.last_scan_ms}ms (${s.snap.scan_files_cached}/${s.snap.scan_files_total} cached)",
     )
-    let proxy_txt = label_proxy_mode(lang, s.snap.config.proxy_mode)
+    let proxy_txt = if s.info.local_codex { t(lang, "仅本机 · 账本只读", "Offline · read-only ledger") }
+        else { label_proxy_mode(lang, s.snap.config.proxy_mode) }
 
     v.row_rev("footer", s.snap_rev, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         v.text("scan", scan_txt, faint_st)
@@ -1286,8 +1302,8 @@ pub fn draw_dashboard_window(s: UiState, mut v: ui.View<UiMsg>) {
                             draw_account_learning_card(s, mut v, vw)
                         }
                     }
-                    if s.snap.config.claude_enabled { draw_claude_card(s, mut v, vw) }
-                    if s.snap.config.antigravity_enabled { draw_antigravity_card(s, mut v, vw) }
+                    if !s.info.local_codex && s.snap.config.claude_enabled { draw_claude_card(s, mut v, vw) }
+                    if !s.info.local_codex && s.snap.config.antigravity_enabled { draw_antigravity_card(s, mut v, vw) }
                     draw_footer(s, mut v)
                 }
                 .Settings => {

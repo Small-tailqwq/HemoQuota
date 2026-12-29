@@ -1,0 +1,488 @@
+namespace core.cycles
+
+/// The catalog exposes the first and latest activity times, not billed turns.
+/// All of this state is transient and scoped to a single account.
+@derive(Eq, Show)
+pub struct ChatActivity {
+    pub owner: str
+    pub created: i64
+    pub updated: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SharedFit {
+    pub full: Option<f64>
+    pub median_c: Option<f64> = .None
+    pub pct: f64
+    pub at_credits: f64
+    pub points: u64
+    pub confirmed: bool
+    /// First observed crossing of the new segment, zero for a single slope.
+    pub segment_from: u32 = 0
+}
+
+pub struct WeekMeasurements {
+    pub local_only: bool = false
+    pub chats: Vec<core.types.TimeInterval> = []
+    pub confirmed: Vec<core.types.TimeInterval> = []
+    pub foreign_usage: Vec<i64> = []
+    pub fits: Map<i64, SharedFit> = Map.new()
+}
+
+@derive(Copy, Default)
+priv struct Reading {
+    at: i64 = 0
+    pct: f64 = 0.0
+    credits: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct Crossing {
+    before: Reading
+    after: Reading
+}
+
+@derive(Copy, Default)
+priv struct Sample {
+    at: i64 = 0
+    pct: f64 = 0.0
+    credits: f64 = 0.0
+    outside: f64 = 0.0
+    inside: f64 = 0.0
+}
+
+priv fn adjacent(a: Sample, b: Sample) -> bool {
+    b.pct == a.pct + 1.0 && b.at - a.at < core.types.FIVE_HOURS_MS
+}
+
+/// A skipped percentage or a full short window between crossings leaves
+/// an unknown debit. Give each continuous run its own intercept. Singletons
+/// carry no slope information and cannot satisfy the sample requirement.
+priv fn center_runs(mut samples: Vec<Sample>, confirmed: bool) -> u64 {
+    let begin = 0u64
+    let differences = 0u64
+    while begin < samples.len() {
+        let end = begin + 1
+        while end < samples.len() {
+            if !confirmed && !adjacent(samples[end - 1], samples[end]) { break }
+            end += 1
+        }
+        differences += end - begin - 1
+        let avg = Sample {}
+        let n = (end - begin).to_f64()
+        // Remove the elapsed time before this run first. A clock that
+        // never advances must stay exactly zero, including in short tails.
+        let origin = samples[begin]
+        for i in begin..end {
+            samples[i].outside -= origin.outside
+            samples[i].inside -= origin.inside
+            avg.pct += samples[i].pct
+            avg.credits += samples[i].credits
+            avg.outside += samples[i].outside
+            avg.inside += samples[i].inside
+        }
+        for i in begin..end {
+            samples[i].pct -= avg.pct / n
+            samples[i].credits -= avg.credits / n
+            samples[i].outside = if confirmed { 0.0 } else { samples[i].outside - avg.outside / n }
+            samples[i].inside = if confirmed { 0.0 } else { samples[i].inside - avg.inside / n }
+        }
+        begin = end
+    }
+    differences
+}
+
+@derive(Copy)
+priv struct WeekSlope {
+    point: f64
+    squared: f64
+    variance: f64
+    outside: f64
+    inside: f64
+    outside_step: f64
+    inside_step: f64
+    differences: u32
+    reliable: bool
+    regular: bool
+}
+
+/// Slow timing drift can look significant after many cumulative crossings.
+/// Apply the same 10x sensitivity bound to the individual step durations.
+/// Gaps have independent offsets and cannot supply timing variation.
+priv fn regular_steps(rows: [Sample], differences: u64) -> bool {
+    let x = 0.0
+    let y = 0.0
+    let xx = 0.0
+    let yy = 0.0
+    let xy = 0.0
+    for i in 1u64..rows.len {
+        let a = rows[i - 1]
+        let b = rows[i]
+        if !adjacent(a, b) { continue }
+        let dx = b.outside - a.outside
+        let dy = b.inside - a.inside
+        x += dx
+        y += dy
+        xx += dx * dx
+        yy += dy * dy
+        xy += dx * dy
+    }
+    // Test whether a non-negative combination of clocks explains one
+    // point per step. Check both axes and the interior least-squares fit.
+    let bound = 0.99 * differences.to_f64()
+    if (xx > 0.0 && x * x >= bound * xx) || (yy > 0.0 && y * y >= bound * yy) { return true }
+    let det = xx * yy - xy * xy
+    let a = x * yy - y * xy
+    let b = y * xx - x * xy
+    det > 1e-10 * xx * yy && a >= 0.0 && b >= 0.0 && x * a + y * b >= bound * det
+}
+
+/// Local C = intercept + C_per_point * used_pct - outside_rate * outside_seconds
+///           - inside_rate * inside_seconds. Both rates may be positive.
+/// Eliminate the intercept and the slope on percentage first. On the two
+/// remaining time columns, the non-negative least squares solution is either
+/// the unconstrained solution or on one of the axes.
+priv fn week_slope(rows: [Sample], confirmed: bool) -> Option<WeekSlope> {
+    if rows.len < 6 { return .None }
+    let samples: Vec<Sample> = Vec.with_capacity(rows.len)
+    for row in rows { samples.push(row) }
+    let differences = center_runs(mut samples, confirmed)
+    if differences < 5 { return .None }
+    let regular = !confirmed && regular_steps(rows, differences)
+    let pp = 0.0
+    let pc = 0.0
+    let px = 0.0
+    let py = 0.0
+    for s in samples {
+        pp += s.pct * s.pct
+        pc += s.pct * s.credits
+        px += s.pct * s.outside
+        py += s.pct * s.inside
+    }
+    if pp <= 0.0 || pc <= 0.0 { return .None }
+
+    let xx = 0.0
+    let yy = 0.0
+    let xy = 0.0
+    let xc = 0.0
+    let yc = 0.0
+    for s in samples {
+        let x = s.outside - s.pct * px / pp
+        let y = s.inside - s.pct * py / pp
+        let c = s.credits - s.pct * pc / pp
+        xx += x * x
+        yy += y * y
+        xy += x * y
+        xc -= x * c
+        yc -= y * c
+    }
+    // Keep the residuals of a weak but solvable clock as counterevidence.
+    // Only exact dependence forces a comparison with the local slope alone.
+    if (px > 0.0 && xx <= 1e-10 * px * px / pp) ||
+        (py > 0.0 && yy <= 1e-10 * py * py / pp) ||
+        (xx > 0.0 && yy > 0.0 && xx * yy - xy * xy <= 1e-10 * xx * yy) {
+        regular = true
+        xx = 0.0
+        yy = 0.0
+    }
+    let outside = if xx > 0.0 { std.num.max<f64>(0.0, xc / xx) } else { 0.0 }
+    let inside = if yy > 0.0 { std.num.max<f64>(0.0, yc / yy) } else { 0.0 }
+    if outside * xc >= inside * yc { inside = 0.0 } else { outside = 0.0 }
+    // Squared sensitivity of the slope to errors in the crossing midpoints.
+    // Include even inactive clocks: a small perturbation can activate either one.
+    let gain = 1.0 / pp
+    let degrees = differences.to_f64() - 1.0
+    if xx > 0.0 && yy > 0.0 {
+        let det = xx * yy - xy * xy
+        gain += (px * px * yy + py * py * xx - 2.0 * px * py * xy) / (pp * pp * det)
+        degrees -= 2.0
+        let a = (xc * yy - yc * xy) / det
+        let b = (yc * xx - xc * xy) / det
+        if a >= 0.0 && b >= 0.0 { outside = a; inside = b }
+    } else if xx > 0.0 {
+        gain += px * px / (pp * pp * xx)
+        degrees -= 1.0
+    } else if yy > 0.0 {
+        gain += py * py / (pp * pp * yy)
+        degrees -= 1.0
+    }
+    // Bound amplification to 10x: a 0.5% RMS error per point must not
+    // shift the estimate by more than 5%, even for a perfect residual fit.
+    if gain * samples.len().to_f64() > 100.0 { regular = true }
+    let point = (pc + px * outside + py * inside) / pp
+    // Do not publish a model whose residuals span more than a meter level.
+    let lo = 0.0
+    let hi = 0.0
+    let squared = 0.0
+    for s in samples {
+        let e = s.credits + s.outside * outside + s.inside * inside - s.pct * point
+        lo = std.num.min<f64>(lo, e)
+        hi = std.num.max<f64>(hi, e)
+        squared += e * e
+    }
+    if !std.f64.is_finite(100.0 * point) { return .None }
+    let variance = squared * gain / degrees
+    .Some(WeekSlope { point, squared, variance, regular, differences: differences.to_u32(),
+        outside, inside, outside_step: px / pp, inside_step: py / pp,
+        reliable: hi - lo <= point && variance <= 0.01 * point * point })
+}
+
+priv fn separated(before: WeekSlope, after: WeekSlope) -> bool {
+    let delta = before.point - after.point
+    let span = std.num.min<u32>(before.differences, after.differences).to_f64()
+    let level = std.num.max<f64>(before.point, after.point)
+    // Four combined standard errors and at least half a meter point
+    // over the shorter observation run.
+    delta * delta > 16.0 * (before.variance + after.variance) &&
+        delta * delta * span * span >= 0.25 * level * level
+}
+
+/// Reprice this segment with the other segment's fitted background rates.
+/// A clock with no activity on the other side has no transferable rate.
+priv fn clock_shift(a: WeekSlope, b: WeekSlope) -> f64 {
+    let x = if b.outside_step > 0.0 { a.outside_step * (b.outside - a.outside) } else { 0.0 }
+    let y = if b.inside_step > 0.0 { a.inside_step * (b.inside - a.inside) } else { 0.0 }
+    x + y
+}
+
+/// A gradual change in shared spending can mimic a new price per point.
+/// Integrating a linear rate over [0,t] gives the two weights below for
+/// its non-negative starting and ending rates. Use only as a competing
+/// explanation, never as a source of the displayed allowance.
+priv fn gradual_spend(samples: [Sample]) -> Option<WeekSlope> {
+    let last = samples[samples.len - 1]
+    let duration = last.inside + last.outside
+    if duration <= 0.0 { return .None }
+    let clocks: Vec<Sample> = Vec.with_capacity(samples.len)
+    for s in samples {
+        let t = s.outside + s.inside
+        let ramp = t * t / (2.0 * duration)
+        clocks.push(Sample { outside: t - ramp, inside: ramp, ..s })
+    }
+    week_slope(clocks.view_of(), false)
+}
+
+/// Compare the whole cycle with a single change in cost per meter point.
+/// Both sides must stand alone. Select the cut by residuals before testing
+/// the slope difference, so a mere offset or clock-rate change cannot win
+/// by moving the cut until it happens to give two different slopes.
+priv fn fit_capacity(mut result: SharedFit, samples: [Sample]) {
+    result.full = .None
+    result.segment_from = 0
+    let .Some(whole) = week_slope(samples, result.confirmed) else { return }
+    if whole.regular { return }
+    if whole.reliable { result.full = .Some(100.0 * whole.point) }
+    let tolerance = 1e-10 * whole.point * whole.point
+    if samples.len < 12 || (whole.squared <= tolerance && whole.inside == 0.0 && whole.outside == 0.0) { return }
+
+    // Require at least a fourfold reduction in squared error to pay for
+    // the extra slope, intercept, clocks and the search over possible cuts.
+    let best = whole.squared / 4.0
+    if !result.confirmed && gradual_spend(samples) is .Some(smooth) && !smooth.regular && smooth.reliable {
+        let drift = (whole.point - smooth.point) * whole.differences.to_f64()
+        if smooth.squared < best && drift * drift > 0.25 * whole.point * whole.point {
+            result.full = .None
+            best = smooth.squared / 4.0
+        }
+    }
+    let split = 0u64
+    let weak_error = whole.squared + 2.0 * tolerance
+    let before = whole
+    let after = whole
+    for i in 6u64..samples.len - 5 {
+        // Do not assign an isolated point at a gap to either fitted slope.
+        if !result.confirmed && (!adjacent(samples[i - 2], samples[i - 1]) ||
+            !adjacent(samples[i], samples[i + 1])) { continue }
+        let .Some(a) = week_slope(samples[0..i], result.confirmed) else { continue }
+        if !a.reliable || (!a.regular && a.squared > best + tolerance) { continue }
+        let .Some(b) = week_slope(samples[i..samples.len], result.confirmed) else { continue }
+        if !b.reliable { continue }
+        if a.regular || b.regular {
+            // A weak segment can refute a pooled estimate without proving
+            // a new one. With two regular segments even an exact tie is
+            // ambiguous. With just one, require the usual fourfold gain.
+            let error = a.squared + b.squared
+            let ambiguous = if a.regular && b.regular { error <= whole.squared + tolerance }
+                else { error + tolerance < whole.squared / 4.0 }
+            if ambiguous && separated(a, b) {
+                result.full = .None
+                weak_error = std.num.min<f64>(weak_error, error)
+            }
+            continue
+        }
+        if a.squared + b.squared >= best { continue }
+        best = a.squared + b.squared
+        split = i
+        before = a
+        after = b
+    }
+    // Shifting a cut by one crossing can borrow timing variation from the
+    // other side. Never prefer that split over a better unidentifiable one.
+    if split == 0 || best + tolerance >= weak_error || !separated(before, after) { return }
+    let delta = before.point - after.point
+    let early = clock_shift(before, after)
+    let late = clock_shift(after, before)
+    if early * early >= delta * delta || late * late >= delta * delta {
+        // A rate change alone can explain the split. Keep a whole-week fit
+        // only when it agrees with the later data within half a meter point.
+        let drift = (whole.point - after.point) * after.differences.to_f64()
+        if drift * drift > 0.25 * after.point * after.point { result.full = .None }
+        return
+    }
+    result.full = .Some(100.0 * after.point)
+    result.segment_from = samples[split].pct.to_u64().to_u32()
+}
+
+/// A diagnostic candidate only. Never assume that most intervals are clean.
+priv fn crossing_median(crossings: [Crossing]) -> Option<f64> {
+    let values: Vec<f64> = []
+    for i in 1..crossings.len {
+        let p = crossings[i - 1].after
+        let q = crossings[i].after
+        if q.pct == p.pct + 1.0 && q.at - p.at < core.types.FIVE_HOURS_MS {
+            values.push(100.0 * (q.credits - p.credits))
+        }
+    }
+    if values.len() < 5 { return .None }
+    values.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    .Some(core.account_estimate.percentile(values.view_of(), 0.5))
+}
+
+/// A confirmed interval uses first crossings and an independent intercept.
+/// Otherwise pair the observations on either side of each integer transition.
+priv fn fit_crossings(
+    crossings: [Crossing], first: i64, latest: Reading, measurements: WeekMeasurements, start_ms: i64, end_ms: i64,
+) -> Option<SharedFit> {
+    let automatic = measurements.local_only
+    let spans: Vec<core.types.TimeInterval> = []
+    for iv in measurements.chats {
+        if (iv.start_ms >= start_ms && iv.start_ms <= latest.at) ||
+            (iv.end_ms >= start_ms && iv.end_ms <= latest.at) { automatic = true }
+        if iv.start_ms >= first && iv.end_ms <= latest.at && iv.end_ms > iv.start_ms {
+            spans.push(iv)
+        }
+    }
+    if !automatic && measurements.confirmed.is_empty() { return .None }
+    let result = SharedFit {
+        full: .None, points: crossings.len, confirmed: false, pct: latest.pct, at_credits: latest.credits,
+        median_c: crossing_median(crossings),
+    }
+    // Overlapping threads should not count the same elapsed time twice.
+    spans.sort_by { a, b =>
+        if a.start_ms < b.start_ms { Ordering.Less } else if a.start_ms > b.start_ms { Ordering.Greater } else { Ordering.Equal }
+    }
+    let samples: Vec<Sample> = Vec.with_capacity(crossings.len)
+    for jump in crossings {
+        let a = jump.before
+        let b = jump.after
+        let inside = 0i64
+        let last = first
+        for span in spans {
+            if span.start_ms >= b.at { break }
+            let from = std.num.max<i64>(last, span.start_ms)
+            if from >= span.end_ms { continue }
+            for t in [a.at, b.at] {
+                inside += std.num.max<i64>(0, std.num.min<i64>(span.end_ms, t) - from)
+            }
+            last = span.end_ms
+        }
+        let elapsed = (a.at - first) + (b.at - first)
+        samples.push(Sample {
+            at: b.at, pct: b.pct, credits: (a.credits + b.credits) / 2.0,
+            outside: (elapsed - inside).to_f64() / 2000.0, inside: inside.to_f64() / 2000.0,
+        })
+    }
+    fit_capacity(mut result, samples.view_of())
+    // The whole week can establish a change outside a confirmed interval.
+    // Only verified observations in the current segment can price that segment.
+    let cutoff = result.segment_from
+    for interval in measurements.confirmed {
+        let from = std.num.max<i64>(interval.start_ms, start_ms)
+        let until = std.num.min<i64>(interval.end_ms, end_ms)
+        if from >= until || from > latest.at { continue }
+        let ambiguous = for t in measurements.foreign_usage {
+            if t >= from && t < until { break true }
+        } else { false }
+        if ambiguous { continue }
+        let whole = crossings.len > 0 && from <= crossings[0].before.at &&
+            until > crossings[crossings.len - 1].after.at
+        let chosen: Vec<Sample> = []
+        let overlaps = false
+        for jump in crossings {
+            if jump.before.at < from || jump.after.at >= until { continue }
+            overlaps = true
+            if whole || jump.after.pct >= cutoff.to_f64() {
+                chosen.push(Sample { pct: jump.after.pct, credits: jump.after.credits, ..Sample {} })
+            }
+        }
+        if !overlaps && (interval.start_ms < start_ms || interval.end_ms > end_ms) { continue }
+        if !result.confirmed || chosen.len() > result.points {
+            result.confirmed = true
+            result.points = chosen.len()
+            fit_capacity(mut result, chosen.view_of())
+            if !whole && result.segment_from == 0 { result.segment_from = cutoff }
+        }
+    }
+    if !automatic && !result.confirmed { return .None }
+    .Some(result)
+}
+
+/// Pair the current account's first high-water readings with the sorted
+/// local spend already selected by replay_weeks. Never mix early resets.
+priv fn shared_fit(
+    cluster: ResetCluster, usage: [BucketRef], histories: [CodexHistory],
+    start_ms: i64, end_ms: i64, business: bool, measurements: WeekMeasurements,
+) -> Option<SharedFit> {
+    let levels: Vec<Reading> = []
+    for s in cluster.group {
+        if core.types.abs_diff_i64(s.reset_ms, cluster.reset_ms) > 10_000 { continue }
+        if s.first_ms >= start_ms && s.first_ms < end_ms {
+            levels.push(Reading { at: s.first_ms, pct: s.first_pct, ..Reading {} })
+        }
+        if s.last_ms > s.first_ms && s.last_ms >= start_ms && s.last_ms < end_ms {
+            levels.push(Reading { at: s.last_ms, pct: s.pct, ..Reading {} })
+        }
+    }
+    if levels.is_empty() { return .None }
+    levels.sort_by { a, b =>
+        if a.at < b.at || (a.at == b.at && a.pct > b.pct) { Ordering.Less }
+        else if a.at == b.at && a.pct == b.pct { Ordering.Equal }
+        else { Ordering.Greater }
+    }
+    let cursor = 0u64
+    let credits = 0.0
+    let previous = Reading { pct: -1.0, ..Reading {} }
+    let latest = levels[0]
+    let crossings: Vec<Crossing> = []
+    for level in levels {
+        // Saturation is censored. Replay exactly the observations available
+        // before the first 100% report, even if more local charges follow.
+        if level.pct >= 100.0 { break }
+        if level.pct < previous.pct { continue }
+        if level.pct != std.f64.round(level.pct) { return .None }
+        while cursor < usage.len && usage[cursor].timestamp_ms <= level.at {
+            let pos = usage[cursor]
+            cursor += 1
+            if pos.timestamp_ms < start_ms { continue }
+            let b = histories[pos.history].usage[pos.bucket]
+            let .Some(price) = core.credits.model_credits(core.types.CycleModel {
+                model: b.model.clone(), speed: b.speed, business,
+                input: b.input, cached: b.cached, output: b.output, ..core.types.CycleModel {}
+            }) else { return .None }
+            credits += price.used
+        }
+        let row = Reading { credits, ..level }
+        if previous.pct >= 0.0 && row.pct == previous.pct + 1.0 && row.at > previous.at &&
+            row.at - previous.at < core.types.FIVE_HOURS_MS {
+            crossings.push(Crossing { before: previous, after: row })
+        }
+        if row.pct > previous.pct { latest = row }
+        previous = row
+    }
+    let .Some(fit) = fit_crossings(crossings.view_of(), levels[0].at, latest, measurements, start_ms, end_ms) else { return .None }
+    // Earlier points can have cost more than the current rate per point.
+    if fit.segment_from == 0 && fit.full is .Some(full) && full < latest.credits { fit.full = .None }
+    .Some(fit)
+}

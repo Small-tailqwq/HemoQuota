@@ -53,9 +53,15 @@ static void check_unchanged(struct snapshot before, const char *file) {
 static const char schema[] =
     "CREATE TABLE logs(id INTEGER PRIMARY KEY,thread_id TEXT,target TEXT,feedback_log_body TEXT);"
     "CREATE TABLE history_items(created);"
+    "CREATE TABLE local_thread_catalog(host_id,source_kind,source_created_at,source_updated_at);"
     "CREATE TABLE usage_entry(source_id,timestamp_ms,model,input_tokens,cache_read_tokens,"
     "output_tokens,speed,provider);";
 static const char sample[] =
+    "INSERT INTO local_thread_catalog VALUES"
+    "('chatgpt:acct:user','chatgpt',1000.25,1001.125),"
+    "('chatgpt:acct:user','vscode',1000,1001),"
+    "('local','chatgpt',1000,1001),"
+    "('chatgpt:acct:user','chatgpt',1002,1001);"
     "INSERT INTO usage_entry VALUES"
     "('codex:a',1234,'model',1,2,3,'Fast','codex'),"
     "('codex:b',2345,'m',4,5,6,'Standard','codex'),"
@@ -118,6 +124,13 @@ static void check_legacy(const char *path) {
     CHECK(!len);
 }
 
+static void check_chat_activity(const char *path) {
+    static const char expected[] = "acct\t1000250\t1001125\n";
+    const uint8_t *p = (const uint8_t *)path;
+    CHECK(hq_codex_chat_activity(p, strlen(path), buf, sizeof(buf), &len) == HQ_SQLITE_OK);
+    CHECK(len == sizeof(expected) - 1 && !memcmp(buf, expected, len));
+}
+
 static void check_skydive(const char *path) {
     int64_t base = 1797800000000;
     int64_t times[8] = {0};
@@ -174,6 +187,7 @@ int main(void) {
     struct snapshot main_file = snapshot(path);
     check_tags(path);
     check_legacy(path);
+    check_chat_activity(path);
     check_skydive(path);
     check_unchanged(main_file, path);
     CHECK(access(wal, F_OK) != 0 && access(shm, F_OK) != 0);
@@ -195,6 +209,7 @@ int main(void) {
     CHECK(rows == 4 && cursor == 2147483648LL + 2051); // One row of overlap at the boundary.
     poll(path, cursor, 2048, sizeof(buf));
     CHECK(rows == 1 && cursor == 2147483648LL + 2051);
+    check_chat_activity(path);
     check_skydive(path);
     check_unchanged(main_file, path);
     check_unchanged(journal, wal);

@@ -17,6 +17,11 @@ test "formatters render Codex credits, percentages, USD, and bilingual durations
     assert codex_total(27552.0, false, .En) == "27,552"
     assert label_codex_left(.En, false, CodexAmounts {}) == "Credits left"
     assert label_codex_left(.Zh, false, CodexAmounts {}) == "剩余 C 点"
+    let unknown = app.state.CodexWindowView { unknown_speed: true }
+    let amount = CodexAmounts { left: .Some(10.0) }
+    assert estimate_mark(CodexAmounts {}, unknown, false) == ""
+    assert estimate_mark(amount, unknown, false) == "≈"
+    assert estimate_mark(amount, unknown, true) == ""
     assert codex_short(14815.76, false, .En) == "14.8k credits"
     assert codex_short(1.0, false, .En) == "1 credit"
     assert codex_short(14815.76, false, .Zh) == "14.8k C"
@@ -86,7 +91,7 @@ test "cycle history localizes stored reasons including older snapshots" {
     for (zh, en) in [
         ("计入", "Counted"), ("归属不明", "Unattributed"), ("记录不全", "Incomplete"),
         ("费率不全", "Missing rates"), ("混合模型", "Mixed models"), ("消耗不足", "Low usage"),
-        ("不可外推", "No estimate"), ("进行中", "Active"),
+        ("不可外推", "No estimate"), ("分段估算", "Segmented"), ("进行中", "Active"),
     ] {
         let reason = if en == "Counted" { "" } else { zh.clone() }
         assert label_cycle_reason(.Zh, reason) == zh

@@ -60,6 +60,7 @@ test "golden parity: Pro100 accountEstimate mean, median, P75 optimistic, volati
         now,
         Set.new(),
         core.types.ASTRA_MODEL,
+        Map.new(),
     )
 
     assert core.account_estimate.normalize_plan("Pro Lite") == "pro100"
@@ -92,8 +93,8 @@ test "golden parity: Pro100 accountEstimate mean, median, P75 optimistic, volati
 }
 
 /// Golden parity test for `cycleHistory.ts`: reset drift clustering (10 min), mode vote,
-/// `firstPct==0` 60s snap, early-reset truncation, and 1-second boundary attribution.
-test "golden parity: cycleHistory 10m drift cluster, early reset truncation, and 1s bucketing" {
+/// `firstPct==0` 60s snap, early-reset truncation, and boundary attribution.
+test "golden parity: cycleHistory 10m drift cluster, early reset truncation, and boundary attribution" {
     let week: i64 = core.cycles.WEEK_MS
     let r1: i64 = 1_795_000_000_000
     // Early reset 2 days early (next start = r2 - week = r1 - 2 days).
@@ -116,7 +117,8 @@ test "golden parity: cycleHistory 10m drift cluster, early reset truncation, and
     core.cycles.add_history_usage(mut h, split_boundary + 2_000, "gpt-6.3-astra", .Fast, 1_000_000, 0, 0, 8.0, true)
 
     let now: i64 = r2 + core.types.DAY_MS
-    let reports: Vec<core.types.CycleReport> = core.cycles.replay_weeks([], [h], [0], now, .None, false)
+    let measurements = core.cycles.WeekMeasurements {}
+    let reports: Vec<core.types.CycleReport> = core.cycles.replay_weeks([], [h], [0], now, .None, false, mut measurements)
     assert reports.len() == 2
 
     // reports is newest-first: reports[0] is cycle 2, reports[1] is cycle 1 (early reset truncated!).
@@ -151,8 +153,10 @@ test "Codex: Fast immediately before early reset and Standard at reset imply the
     core.cycles.observe_week(mut h, "codex", 10_080, r2 / 1000, 40.0, "pro100", r2 - 1000)
     core.cycles.add_history_usage(mut h, cut - 1, core.types.ASTRA_MODEL, .Fast, 1_000_000, 0, 0, 8.0, true)
     core.cycles.add_history_usage(mut h, cut, core.types.ASTRA_MODEL, .Standard, 1_000_000, 0, 0, 8.0, true)
+    assert h.usage[0].timestamp_ms == cut - 1 && h.usage[1].timestamp_ms == cut
     let now = r2 + core.types.DAY_MS
-    let reports = core.cycles.replay_weeks([], [h], [0], now, .None, false)
+    let measurements = core.cycles.WeekMeasurements {}
+    let reports = core.cycles.replay_weeks([], [h], [0], now, .None, false, mut measurements)
     assert reports.len() == 2 && reports[0].start_ms == cut && reports[1].end_ms == cut
     for i in 0..2 {
         let r = reports[i]
@@ -162,7 +166,7 @@ test "Codex: Fast immediately before early reset and Standard at reset imply the
         assert_close(summary.used, if i == 0 { 200.0 } else { 400.0 }, 1e-6)
         assert_close(summary.full ?? 0.0, 500.0, 1e-6)
     }
-    let est = core.account_estimate.estimate_plan(reports.view_of(), now, Set.new(), core.types.ASTRA_MODEL)
+    let est = core.account_estimate.estimate_plan(reports.view_of(), now, Set.new(), core.types.ASTRA_MODEL, measurements.fits)
     assert_close(est.average ?? 0.0, 500.0, 1e-6)
 }
 
@@ -204,7 +208,8 @@ test "early reset tolerates a late quota observation only with boundary evidence
         core.cycles.observe_week(mut h, "codex", 10_080, new_reset / 1000, next_pct, "pro100", cut + 12_272)
         core.cycles.add_history_usage(mut h, cut - 1000, "gpt-6.3-astra", .Standard, 100, 0, 0, 1.0, true)
         core.cycles.add_history_usage(mut h, cut + 1000, "gpt-6.3-astra", .Standard, 200, 0, 0, 2.0, true)
-        let rows = core.cycles.replay_weeks([], [h, other], [0, 1], new_reset + 1000, .None, false)
+        let measurements = core.cycles.WeekMeasurements {}
+        let rows = core.cycles.replay_weeks([], [h, other], [0, 1], new_reset + 1000, .None, false, mut measurements)
         assert rows.len() == 2 && rows[1].partial == expected
         assert rows[1].end_ms == cut && rows[1].models[0].input == 100 && rows[0].models[0].input == 200
     }
@@ -221,7 +226,7 @@ test "API estimates use actual per-cycle token costs, excluding partial and acti
     a.models[0].cost_usd = 400.0
     b.models[0].cost_usd = 500.0
     c.models[0].cost_usd = 900.0
-    let plans = core.account_estimate.estimate_plan([a, b, c, bad, active], now, Set.new(), core.types.ASTRA_MODEL)
+    let plans = core.account_estimate.estimate_plan([a, b, c, bad, active], now, Set.new(), core.types.ASTRA_MODEL, Map.new())
     let api = app.state.api_history(plans.weeks.view_of(), 12)
     assert plans.count == 3 && plans.average == .Some(28000.0)
     assert api.mean == .Some(1200.0) && api.median == .Some(1000.0) && api.p75 == .Some(1400.0)

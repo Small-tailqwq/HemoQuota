@@ -3,8 +3,9 @@ namespace store.snapshot
 /// Magic header for HemoQuota packed binary ledger (`HQL1`).
 pub const LEDGER_MAGIC: [u8; 4] = b"HQL1"
 
-/// V5 retains turn-to-bucket ranges for delayed Codex speed tags. V4 is read in place.
-pub const LEDGER_VERSION: u8 = 5u8
+/// V7 retains the last applied thread tier across appends. V6 was the
+/// millisecond-timestamp build and used the same layout as V5.
+pub const LEDGER_VERSION: u8 = 7u8
 
 /// Maximum accepted ledger file size (32 MiB — actual target stays compact).
 pub const MAX_LEDGER_BYTES: u64 = 33_554_432
@@ -59,7 +60,7 @@ pub fn encode_ledger(ledger: PersistedLedger) -> Vec<u8> {
 }
 
 priv fn ledger_reader(bytes: [u8]) -> Option<bind.Reader> {
-    if bytes.len < 5 || (bytes[4] != LEDGER_VERSION && bytes[4] != 4u8) { return .None }
+    if bytes.len < 5 || bytes[4] < 4u8 || bytes[4] > LEDGER_VERSION { return .None }
     let reader: bind.Reader = try {
         bind.reader_with_limit(bytes, MAX_LEDGER_BYTES)?
     } catch { bind.TooLarge { .. } => return .None }
@@ -72,7 +73,7 @@ priv fn ledger_reader(bytes: [u8]) -> Option<bind.Reader> {
 /// Verify the header, schema and trailing-byte exhaustion.
 pub fn decode_ledger(bytes: [u8]) -> Option<PersistedLedger> {
     let .Some(reader) = ledger_reader(bytes) else { return .None }
-    if bytes[4] == 4u8 { return decode_v4(bytes, move reader) }
+    if bytes[4] < LEDGER_VERSION { return decode_previous(bytes, move reader) }
     let ledger: PersistedLedger = try {
         let v: PersistedLedger = bind.Pack.unpack(bytes, mut reader)?
         bind.finished(bytes, reader)?

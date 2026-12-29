@@ -28,6 +28,10 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
     v.col("settings_wrap", ui.Box { gap: 12.0 }) { mut v =>
         // 1. Network & Proxy Security card
         v.col("sec_proxy", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+            if s.info.local_codex {
+                v.text("offline", t(lang, "仅使用本机 Codex 记录，账本只读。", "Local Codex records only. Ledger is read-only."), quiet_st)
+                return
+            }
             v.text("title", t(lang, "网络与系统代理策略", "Network & Proxy Policy"), sec_st)
             v.text(
                 "desc",
@@ -81,6 +85,7 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
                 .Dark,
             )
 
+            if s.info.local_codex { return }
             v.rect("div_2", ui.Box { h: .Fixed(1.0), style: div_st })
             ui.kit.switch(
                 mut v,
@@ -158,7 +163,9 @@ pub fn draw_settings_panel(s: UiState, mut v: ui.View<UiMsg>) {
             }
             v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
                 v.button_styled("act_refresh", t(lang, "立即刷新", "Refresh Now"), pri_st, .Refresh)
-                v.button_styled("act_reset", t(lang, "重置本地缓存", "Reset Cache"), ghost_st, .ResetCache)
+                if !s.info.local_codex {
+                    v.button_styled("act_reset", t(lang, "重置本地缓存", "Reset Cache"), ghost_st, .ResetCache)
+                }
                 v.space()
                 v.button_styled("act_back", t(lang, "完成", "Done"), ghost_st, .CloseSettings)
             }

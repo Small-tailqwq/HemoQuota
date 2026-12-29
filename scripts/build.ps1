@@ -4,6 +4,7 @@ param(
     [string]$Profile = "release",
     [string]$OutPath = "",
     [switch]$GuiSubsystem,
+    [switch]$LocalCodex,
     [switch]$D3D12,
     [switch]$SkipCheck
 )
@@ -17,7 +18,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($OutPath)) {
     $targetDir = Join-Path $repoRoot "target"
     New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
-    $OutPath = Join-Path $targetDir "HemoQuota.exe"
+    $fileName = if ($LocalCodex) { "HemoQuota-Local.exe" } else { "HemoQuota.exe" }
+    $OutPath = Join-Path $targetDir $fileName
 } else {
     $parent = Split-Path -Parent $OutPath
     if (-not [string]::IsNullOrWhiteSpace($parent)) {
@@ -34,7 +36,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "blood check failed with exit $LASTEXITCODE" }
     }
 
-    $args = @("build", "hemoquota.main", "-o", $OutPath)
+    $entry = if ($LocalCodex) { "hemoquota.offline.main" } else { "hemoquota.main" }
+    $args = @("build", $entry, "-o", $OutPath)
     switch ($Profile) {
         "dev"     { $args += "--dev" }
         "release" { $args += "--release" }
@@ -49,6 +52,15 @@ try {
     $stage = (New-Item -ItemType Directory -Path (Join-Path $target $name)).FullName
     try {
         New-HemoQuotaBuildTree -Root $repoRoot -Stage $stage -D3D12:$D3D12
+        if ($LocalCodex) {
+            # Keep the network shim and its import library out of the offline binary.
+            $manifest = Join-Path $stage "app/package.blood"
+            $package = (Get-Content -LiteralPath $manifest -Raw -Encoding utf8).
+                Replace('entry: "hemoquota.main"', 'entry: "hemoquota.offline.main"').
+                Replace('"ffi/winhttp_shim.c", ', '').
+                Replace('"winhttp", ', '')
+            Set-Content -LiteralPath $manifest -Value $package -NoNewline -Encoding utf8
+        }
         Push-Location $stage
         try {
             & blood @args --db (Join-Path $stage "store")

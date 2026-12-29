@@ -37,14 +37,17 @@ priv fn match_saved(
     }
     run = 0
     for i in 0..n {
-        if cp.history.usage[i].speed != .Unknown { continue }
+        if cp.history.usage[i].speed != .Unknown && !cp.inferred(i) { continue }
         let fingerprint = key(cp, i, mut run, include_turn)
         if positions.get_cloned(fingerprint) != .Some(i) { continue }
         if run < cp.speed_runs.len() && cp.speed_runs[run].first <= i {
             let r = cp.speed_runs[run]
             if idx.observed(r.thread_id, r.turn_id).is_some() { continue }
         }
-        if saved.get_cloned(fingerprint) is .Some(speed) { cp.history.usage[i].speed = speed }
+        if saved.get_cloned(fingerprint) is .Some(speed) && speed != .Unknown {
+            cp.history.usage[i].speed = speed
+            cp.set_inferred(i, false)
+        }
     }
 }
 
@@ -61,7 +64,7 @@ pub fn preserve(
     let run = 0u64
     for i in 0..previous.history.usage.len() {
         let b = previous.history.usage[i]
-        if b.speed == .Unknown { continue }
+        if b.speed == .Unknown || previous.inferred(i) { continue }
         let fingerprint = key(previous, i, mut run, include_turn)
         let speed = if saved.contains(fingerprint) { core.types.CodexSpeed.Unknown } else { b.speed }
         saved.insert(fingerprint, speed)
@@ -132,4 +135,23 @@ test "legacy speeds: require an unambiguous source and token match, keep explici
         else if i == 3 { assert b.speed == .Standard }
         else { assert b.speed == .Unknown }
     }
+}
+
+test "per-request evidence wins over an applied default, even after rebase" {
+    let src = ingest.checkpoint.FileCheckpoint { source_id: "codex:a" }
+    for i in 1i64..4 {
+        core.cycles.add_history_usage(mut src.history, i * 1000, "m", .Standard, 1, 2, 3, 0.25, false)
+    }
+    src.set_inferred(0, true)
+    src.set_inferred(2, true)
+    let journal = ingest.speed_journal.SpeedJournalIndex.empty()
+    let cps: Vec<ingest.checkpoint.FileCheckpoint> = [src.clone()]
+    restore_rows(mut cps, journal, "codex:a\t1:m:1:2:3\tFast\ncodex:a\t2:m:1:2:3\tFast\ncodex:a\t3:m:1:2:3\tFast\ncodex:a\t3:m:1:2:3\tUltrafast\n")
+    assert cps[0].history.usage[0].speed == .Fast && !cps[0].inferred(0)
+    assert cps[0].history.usage[1].speed == .Standard
+    assert cps[0].history.usage[2].speed == .Standard && cps[0].inferred(2)
+    src.history.usage[2].speed = .Fast
+    preserve(cps[0], mut src, journal)
+    assert src.history.usage[0].speed == .Fast && !src.inferred(0)
+    assert src.history.usage[2].speed == .Fast && src.inferred(2)
 }

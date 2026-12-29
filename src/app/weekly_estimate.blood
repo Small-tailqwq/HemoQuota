@@ -115,6 +115,37 @@ priv fn compatible_skip(next: WeekReading, offset: f64, capacity: f64) -> bool {
     highest >= next.pct - 1.0 - tolerance && lowest <= next.pct + tolerance
 }
 
+/// At a new integer level the remaining allowance is bounded by the previous
+/// percentage. Debit subsequent local spend from that same opening balance.
+priv fn apply_shared_week(mut w: app.state.CodexWindowView, fit: core.cycles.SharedFit, replay_pct: f64) {
+    if (w.used_pct == 100.0 || replay_pct == 100.0) && w.net_pct == w.used_pct && !w.blocked && !w.approximate {
+        w.est_full_c = fit.full
+        w.remaining_c = .Some(0.0)
+        w.approximate = fit.full.is_some()
+        return
+    }
+    let repeated = replay_pct == w.used_pct && w.used_pct < 5.0 && fit.pct >= 5.0
+    if (w.est_full_c.is_none() && !repeated) || w.blocked || w.approximate || w.used_pct != w.net_pct ||
+        w.used_pct != std.f64.round(w.used_pct) || w.used_pct >= 100.0 ||
+        (fit.pct > w.used_pct + 5.0 && replay_pct != w.used_pct) ||
+        fit.at_credits > w.used_c + 0.000001 { return }
+    let .Some(full) = fit.full else {
+        // The local-only cumulative ratio is biased when the origin is missing.
+        w.est_full_c = .None
+        w.remaining_c = .None
+        return
+    }
+    // After a change, pre-change C are already accounted for by the meter.
+    // Subtracting them at the new rate can exhaust a still-open window.
+    let limit = full * (101.0 - fit.pct) / 100.0
+    let opening = if fit.segment_from > 0 { limit } else { std.num.min<f64>(full - fit.at_credits, limit) }
+    let left = opening - (w.used_c - fit.at_credits)
+    let ceiling = full * (101.0 - w.used_pct) / 100.0
+    w.est_full_c = .Some(if fit.segment_from > 0 { full } else { std.num.max<f64>(full, w.used_c) })
+    w.remaining_c = .Some(std.num.max<f64>(0.0, std.num.min<f64>(left, ceiling)))
+    w.approximate = true
+}
+
 /// The 88 -> 87 crossing is twelve steps after 100 -> 99.
 /// Only the first advance to a new high can locate a boundary. Concurrent
 /// sessions may keep reporting the preceding level for several turns.

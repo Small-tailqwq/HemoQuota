@@ -841,6 +841,7 @@ pub fn demo_snapshot(lang: Lang) -> AppSnapshot {
 
 /// Ephemeral data kept outside the versioned ledger snapshot.
 pub struct RuntimeInfo {
+    pub local_codex: bool = false
     pub claude_status: Option<hemoquota.net.ClaudeApiStatusCode> = .None
     pub short: core.forecast.Forecast = core.forecast.Forecast {}
     pub week: core.forecast.Forecast = core.forecast.Forecast {}

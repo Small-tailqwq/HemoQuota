@@ -49,6 +49,26 @@ pub struct FileCheckpoint {
     pub live_plan: str = ""
     pub speed_runs: Vec<SpeedRun> = []
     pub legacy_untracked: bool = false
+    // Last applied setting on this thread, carried across incremental reads.
+    pub applied_ms: i64 = 0
+    pub applied_model: str = ""
+    pub applied_speed: core.types.CodexSpeed = .Unknown
+    // Indexed like history.usage. A thread default may still be replaced
+    // by a unique per-request tier from the previous ledger or legacy index.
+    pub inferred_tiers: Vec<bool> = []
+}
+
+pub fn FileCheckpoint.inferred(cp: FileCheckpoint, i: u64) -> bool {
+    i < cp.inferred_tiers.len() && cp.inferred_tiers[i]
+}
+
+pub fn FileCheckpoint.set_inferred(mut cp: FileCheckpoint, i: u64, inferred: bool) {
+    if inferred && i >= cp.inferred_tiers.len() {
+        let need = i + 1
+        cp.inferred_tiers.reserve(need - cp.inferred_tiers.len())
+        while cp.inferred_tiers.len() < need { cp.inferred_tiers.push(false) }
+    }
+    if i < cp.inferred_tiers.len() { cp.inferred_tiers[i] = inferred }
 }
 
 /// Earlier ledgers collapsed all weekly levels into one record. Replay only
@@ -70,6 +90,7 @@ pub fn FileCheckpoint.reconcile_speeds(mut cp: FileCheckpoint, idx: ingest.speed
         let .Some(speed) = idx.observed(run.thread_id, run.turn_id) else { continue }
         for i in run.first..run.end {
             cp.history.usage[i].speed = speed
+            cp.set_inferred(i, false)
         }
     }
 }

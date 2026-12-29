@@ -158,6 +158,7 @@ def check(binary, root):
     assert "--demo" in help_text and "--view" in help_text
     assert run("--demo", "--dump-live-summary") == help_text
     assert run("--headless-render") == help_text
+    assert run("--codex-only", stamp(123), stamp(120)) == help_text
     assert not app.exists()
     bench = run("--bench-scan", home / ".codex")
     size = session.stat().st_size + archive.stat().st_size
@@ -177,7 +178,7 @@ def check(binary, root):
         if os.name != "nt":
             assert app.stat().st_mode & 0o077 == 0
             assert ledger.stat().st_mode & 0o077 == 0
-        assert data.startswith(b"HQL1\x05")
+        assert data.startswith(b"HQL1\x07")
         # std.path.join keeps the home prefix and uses "/" for appended components.
         sky_key = str(home) + "/" + sky_db.relative_to(home).as_posix()
         assert hashlib.sha256(sky_key.encode()).hexdigest()[:16].encode() in data
@@ -232,9 +233,80 @@ def check(binary, root):
     assert all(p.read_bytes() == data for p, data in originals.items())
 
 
+def check_shared_week(binary, root, offline_build):
+    home = root / "Local only"
+    codex = home / ".codex"
+    support = home / "Library/Application Support"
+    env = {"HOME": str(home), "CODEX_HOME": str(codex), "HEMOQUOTA_NO_KEYCHAIN": "1",
+           "PATH": "/usr/bin:/bin"}
+    if os.name == "nt":
+        env.update(USERPROFILE=str(home), APPDATA=str(support), SYSTEMROOT=os.environ["SYSTEMROOT"])
+    base = int(time.time()) - 600
+    session = codex / "sessions" / ("rollout-" + SESSION + ".jsonl")
+    catalog = codex / "sqlite/codex.db"
+    catalog.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(catalog)) as db:
+        db.execute("CREATE TABLE local_thread_catalog(host_id, source_kind, source_created_at, source_updated_at)")
+        db.executemany("INSERT INTO local_thread_catalog VALUES (?,?,?,?)", [
+            (f"chatgpt:{ACCOUNT}:user", "chatgpt", base + 13, base + 35),
+            ("chatgpt:other:user", "chatgpt", base + 8, base + 40),
+            (f"chatgpt:{ACCOUNT}:user", "vscode", base + 3, base + 26),
+        ])
+        db.commit()
+    before = catalog.read_bytes()
+
+    def generate(shared):
+        records = [metadata(SESSION, base, "gpt-6.3-astra")]
+        total = 0
+        for i, elapsed in enumerate([4, 10, 16, 23, 31, 38, 43, 55]):
+            # The invisible debit is positive in every interval. It doubles
+            # inside the observed Chat bracket. Neither rate is given to the app.
+            hidden = 2 * (elapsed + max(0, min(elapsed, 35) - 13)) if shared else 0
+            for side in (-1, 1):
+                t = base + elapsed + side
+                target = (90 + i * 100 + side - hidden) * 1000
+                records.append(usage(SESSION, t, str(len(records)), {"output_tokens": target - total},
+                                     {"output_tokens": target}, "standard"))
+                total = target
+                records.append({"type": "event_msg", "timestamp": stamp(t), "payload": {
+                    "type": "token_count", "rate_limits": {"limit_id": "codex", "plan_type": "pro100",
+                    "primary": {"window_minutes": 10080, "used_percent": 2 + i + (side == 1),
+                                "resets_at": base + 604800}}}})
+        write(session, lines(*records))
+        return total // 1000
+
+    for shared in (True, False):
+        used = generate(shared)
+        options = [] if offline_build else ["--local-codex"]
+        if not shared:
+            options = ["--codex-only", stamp(base + 1), stamp(base + 57)]
+        result = subprocess.run([binary, "--dump-live-summary", *options], env=env, cwd=root,
+                                capture_output=True, text=True, timeout=30, check=True).stdout
+        assert ACCOUNT not in result and SESSION not in result
+        assert "claude " not in result and "ag connected=" not in result
+        week = next(line for line in result.splitlines() if line.startswith("week "))
+        fields = dict(pair.split("=") for pair in week.split()[1:])
+        assert fields["date"] == datetime.fromtimestamp(base).strftime("%m/%d")
+        assert fields["method"] == ("shared" if shared else "confirmed"), week
+        assert int(fields["crossings"]) == 8 and float(fields["local_c"]) == used
+        assert fields["learned"] == "false"
+        assert (float(fields["median_candidate_c"]) < 10_000) == shared
+        assert abs(float(fields["full_c"]) - 10_000) < 1e-5, week
+        assert not (support / "HemoQuota/ledger.bin").exists()
+        assert catalog.read_bytes() == before
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("Usage: python3 macOS/tests/logs_test.py path/to/HemoQuota")
+    offline = sys.argv[2:] == ["--offline-build"]
+    if len(sys.argv) != 2 and not offline:
+        raise SystemExit("Usage: python3 macOS/tests/logs_test.py path/to/HemoQuota [--offline-build]")
+    exe = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="hq-test-") as folder:
-        check(Path(sys.argv[1]).resolve(strict=True), Path(folder).resolve())
+        if offline:
+            image = exe.read_bytes().lower()
+            for marker in (b"winhttp.dll", b"wininet.dll", b"chatgpt.com", b"api.anthropic.com", b"auth.json"):
+                assert marker not in image, marker
+        else:
+            check(exe, Path(folder).resolve())
+        check_shared_week(exe, Path(folder).resolve(), offline)
     print("Offline log and ledger tests passed")

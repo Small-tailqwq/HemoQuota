@@ -193,7 +193,8 @@ done:
     return status;
 }
 
-int32_t hq_codex_legacy_speeds(
+static int32_t read_three_columns(
+    const char *query,
     const uint8_t *path, size_t path_len,
     uint8_t *out, size_t cap, uint64_t *out_len
 ) {
@@ -205,7 +206,7 @@ int32_t hq_codex_legacy_speeds(
 
     sqlite3_stmt *stmt = NULL;
     status = HQ_SQLITE_ERR_QUERY;
-    if (prepare(db, HQ_LEGACY_SPEEDS_SQL, &stmt)) {
+    if (prepare(db, query, &stmt)) {
         size_t pos = 0;
         int rc;
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
@@ -228,6 +229,16 @@ int32_t hq_codex_legacy_speeds(
     sqlite3_finalize(stmt);
     sqlite3_close(db);
     return status;
+}
+
+int32_t hq_codex_legacy_speeds(const uint8_t *path, size_t len,
+                               uint8_t *buf, size_t cap, uint64_t *out_len) {
+    return read_three_columns(HQ_LEGACY_SPEEDS_SQL, path, len, buf, cap, out_len);
+}
+
+int32_t hq_codex_chat_activity(const uint8_t *path, size_t len,
+                               uint8_t *buf, size_t cap, uint64_t *out_len) {
+    return read_three_columns(HQ_CHAT_ACTIVITY_SQL, path, len, buf, cap, out_len);
 }
 
 int32_t hq_skydive_read_timestamps(

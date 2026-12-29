@@ -123,6 +123,7 @@ priv fn history_window(samples: [LearnedSample], at_ms: i64) -> Vec<LearnedSampl
 /// One week observation returned by `estimate_plan`.
 @derive(Eq, Show)
 pub struct EstimatedWeek {
+    pub shared: Option<core.cycles.SharedFit> = .None
     pub used_usd: f64 = 0.0
     pub full_usd: Option<f64> = .None
     pub start_ms: i64
@@ -157,12 +158,14 @@ pub struct PlanEstimate {
 }
 
 /// Replay closed & active 7d Codex cycles chronologically without target leakage.
-/// Exact port of `estimatePlan(reports, now, uncertain, model)` in `src/shared/accountEstimate.ts`.
+/// A mixed week may have a measurable slope despite missing its beginning.
+/// Keep the existing learning gates independent of this display estimate.
 pub fn estimate_plan(
     reports: [core.types.CycleReport],
     now_ms: i64,
     uncertain_resets: Set<i64>,
     model: str,
+    fits: Map<i64, core.cycles.SharedFit>,
 ) -> PlanEstimate {
     let recent: Vec<core.types.CycleReport> = []
     let min_end: i64 = now_ms - 2 * HORIZON_MS
@@ -206,10 +209,14 @@ pub fn estimate_plan(
             .Some(c) => !c.skipped.is_empty(),
             .None => true,
         }
-        let credits_full: Option<f64> = match credits {
-            .Some(c) => c.full,
-            .None => .None,
-        }
+        // All priced models draw on the same meter. The dominant-model rule
+        // below still excludes mixed periods from per-model averages.
+        let shared: Option<core.cycles.SharedFit> = if !uncertain_resets.contains(r.reset_ms) && !has_skipped &&
+            net_pct == r.pct {
+            fits.get_cloned(r.reset_ms)
+        } else { .None }
+        let credits_full: Option<f64> = if shared is .Some(fit) { fit.full }
+            else if credits is .Some(c) { c.full } else { .None }
         let credits_used: Option<f64> = match credits {
             .Some(c) => .Some(c.used),
             .None => .None,
@@ -224,6 +231,9 @@ pub fn estimate_plan(
             "费率不全"
         } else if model == "mixed" {
             "混合模型"
+        } else if shared is .Some(fit) && fit.segment_from > 0 {
+            // The later slope describes the current rate, not an entire week.
+            "分段估算"
         } else if !(net_pct >= 30.0 && r.pct <= 100.0) {
             "消耗不足"
         } else if credits_full.is_none() {
@@ -267,6 +277,7 @@ pub fn estimate_plan(
         let usd = 0.0
         for m in r.models { usd += m.cost_usd }
         weeks_chrono.push(EstimatedWeek {
+            shared,
             used_usd: usd,
             full_usd: if comparable && net_pct >= 5.0 && usd > 0.0 { .Some(usd * 100.0 / net_pct) } else { .None },
             start_ms: r.start_ms,
@@ -276,7 +287,7 @@ pub fn estimate_plan(
             sky_share,
             sky_seconds,
             used_c: credits_used,
-            estimate_c: if comparable { credits_full } else { .None },
+            estimate_c: if comparable || shared.is_some() { credits_full } else { .None },
             prior_mean_c: prior,
             average_c: average,
             index,
@@ -353,6 +364,9 @@ pub fn group_accounts(
     now_ms: i64,
     active_reset: Option<i64>,
     sky_by_account: Map<str, Vec<core.types.TimeInterval>>,
+    chat_activity: [core.cycles.ChatActivity],
+    confirmed: [core.types.TimeInterval],
+    local_only: bool,
 ) -> Vec<AccountPlanSummary> {
     let grouped_keys: Vec<str> = []
     let grouped_lists: Vec<Vec<u64>> = []
@@ -389,6 +403,22 @@ pub fn group_accounts(
             .None => false,
         }
         let acct_reset: Option<i64> = if is_current { active_reset } else { .None }
+        let measurements = core.cycles.WeekMeasurements { local_only, ..core.cycles.WeekMeasurements {} }
+        for row in chat_activity {
+            if row.owner != acct_key { continue }
+            measurements.chats.push(core.types.TimeInterval { start_ms: row.created, end_ms: row.updated })
+        }
+        for iv in confirmed {
+            if iv.end_ms > now_ms { continue }
+            measurements.confirmed.push(iv)
+        }
+        if !measurements.confirmed.is_empty() {
+            for h in histories {
+                if h.external { continue }
+                if h.account_scoped && h.account_hash is .Some(owner) && owner == acct_key { continue }
+                for b in h.usage { measurements.foreign_usage.push(b.timestamp_ms) }
+            }
+        }
         let weeks: Vec<core.types.CycleReport> = core.cycles.replay_weeks(
             [],
             histories,
@@ -396,6 +426,7 @@ pub fn group_accounts(
             now_ms,
             acct_reset,
             true,
+            mut measurements,
         )
 
         let all_samples: Vec<core.cycles.LimitSample> = []
@@ -464,7 +495,7 @@ pub fn group_accounts(
                 }
             }
             for model in distinct_models {
-                let stats: PlanEstimate = estimate_plan(same_plan.view_of(), now_ms, uncertain, model)
+                let stats: PlanEstimate = estimate_plan(same_plan.view_of(), now_ms, uncertain, model, measurements.fits)
                 if stats.weeks.is_empty() { continue }
                 out.push(AccountPlanSummary {
                     account_key: acct_key.clone(),

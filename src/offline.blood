@@ -1,0 +1,27 @@
+namespace hemoquota.offline
+
+priv layer LocalLogs: hemoquota.RefreshSource needs {
+    std.sys.Fs, std.sys.Clock, hemoquota.ffi.SqliteRo,
+} {
+    fn read(mut svc: app.service.AppService, manual: bool, at: i64, move env: std.sys.EnvMap) -> app.state.AppSnapshot {
+        let _ = manual
+        provide { std.sys.Env.Fixed(move env) } { svc.refresh_local_pins(at) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        ui.WindowHost,
+        hemoquota.ffi.MacSys,
+        hemoquota.ffi.TraySys,
+        hemoquota.ffi.PinWatch,
+        hemoquota.ffi.UiWake,
+        hemoquota.ffi.WinSqliteSys,
+        hemoquota.ffi.WinSqliteRo,
+        LocalLogs,
+    } {
+        hemoquota.run(true)
+    }
+}
