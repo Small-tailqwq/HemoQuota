@@ -83,8 +83,11 @@ static NSURL *provider_url(const uint8_t *bytes, size_t count) {
     if ([host hasSuffix:@":443"]) host = [host substringToIndex:host.length - 4];
     NSString *path = [raw substringFromIndex:slash.location];
     if ([host isEqualToString:@"chatgpt.com"] || [host isEqualToString:@"chat.openai.com"]) {
+        // Keep the history query as narrow as the request in work_history.blood.
         if (![@[@"/backend-api/wham/usage", @"/backend-api/wham/rate-limit-reset-credits",
-                @"/api/codex/usage", @"/api/codex/rate-limit-reset-credits"] containsObject:path]) return nil;
+                @"/backend-api/wham/usage/plan_limit_history?days=7",
+                @"/api/codex/usage", @"/api/codex/rate-limit-reset-credits",
+                @"/api/codex/usage/plan_limit_history?days=7"] containsObject:path]) return nil;
     } else if (![host isEqualToString:@"api.anthropic.com"] || ![path isEqualToString:@"/api/oauth/usage"]) {
         return nil;
     }

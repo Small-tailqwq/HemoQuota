@@ -189,6 +189,10 @@ static void test_rejections(void) {
         "https://evil.example/chatgpt.com", "https://user:pass@chatgpt.com/api/codex/usage",
         "https://chatgpt.com:8443/api/codex/usage", "https://chatgpt.com/../api/codex/usage",
         "https://chatgpt.com/api/codex/usage?x", "https://api.anthropic.com/api/codex/usage",
+        "https://chatgpt.com/backend-api/wham/usage/plan_limit_history",
+        "https://chatgpt.com/backend-api/wham/usage/plan_limit_history?days=30",
+        "https://chat.openai.com/api/codex/usage/plan_limit_history?days=7&extra=1",
+        "https://api.anthropic.com/backend-api/wham/usage/plan_limit_history?days=7",
         "https://chatgpt.com/api/oauth/usage", "https://127.0.0.1/api/codex/usage", "file:///tmp",
         "https://chatgpt.com\\@evil.example/api/codex/usage", "https://chatgpt.com%00/api/codex/usage"};
     for (size_t i = 0; i < sizeof(invalid)/sizeof(*invalid); i++)
@@ -237,6 +241,26 @@ static void test_routing(void) {
     assert(get(codex, auth, 1, 0) == HQ_HTTP_OK);
     EQUAL(lastProxy, @"");
     EQUAL(noProxy, @"*");
+}
+
+static void test_work_history(void) {
+    const char *urls[] = {
+        "https://chatgpt.com/backend-api/wham/usage/plan_limit_history?days=7",
+        "https://chat.openai.com/api/codex/usage/plan_limit_history?days=7"
+    };
+    for (size_t i = 0; i < sizeof(urls)/sizeof(*urls); i++) {
+        reset();
+        proxies = @[];
+        int before = requests;
+        assert(get(urls[i], auth, 0, 0) == HQ_HTTP_ERR_PROXY_REQUIRED && requests == before);
+        proxies = @[proxy(kCFProxyTypeHTTPS, @"127.0.0.1", @7890)];
+        assert(get(urls[i], auth, 0, 0) == HQ_HTTP_OK && status == 200 && requests == before + 1);
+        EQUAL(lastURL, [NSString stringWithUTF8String:urls[i]]);
+        EQUAL(lastProxy, @"http://127.0.0.1:7890");
+        assert([sentHeaders containsObject:@"ChatGPT-Account-Id: sample"]);
+        assert(pinnedPort == 7890 && verifyPeer == 1 && verifyHost == 2 && follow == 0);
+    }
+    proxies = @[];
 }
 
 static void test_results(void) {
@@ -335,6 +359,7 @@ int main(void) {
         test_proxy_parser();
         test_rejections();
         test_routing();
+        test_work_history();
         test_results();
         test_loopback();
         test_wire_format();
