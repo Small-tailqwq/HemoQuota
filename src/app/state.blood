@@ -841,6 +841,9 @@ pub fn demo_snapshot(lang: Lang) -> AppSnapshot {
 
 /// Ephemeral data kept outside the versioned ledger snapshot.
 pub struct RuntimeInfo {
+    pub sharing: store.work.Preferences = store.work.Preferences {}
+    pub sharing_error: bool = false
+    pub work: WorkView = WorkView {}
     pub local_codex: bool = false
     pub claude_status: Option<hemoquota.net.ClaudeApiStatusCode> = .None
     pub short: core.forecast.Forecast = core.forecast.Forecast {}
@@ -848,6 +851,28 @@ pub struct RuntimeInfo {
     pub config_error: bool = false
     pub ledger_error: bool = false
     pub compact: bool = false
+}
+
+@derive(Default)
+pub struct WorkView {
+    pub owner: str = ""
+    pub verified: bool = false
+    pub failed: bool = false
+    pub cache_error: bool = false
+    pub report: Option<core.work.Report> = .None
+    pub daily_bp: Option<f64> = .None
+    pub times: WorkTimes = WorkTimes {}
+    pub reset_unconfirmed: bool = false
+    pub applied: bool = false
+}
+
+/// Presentation only. Never use wall-clock labels to identify a report.
+@derive(Default)
+pub struct WorkTimes {
+    pub local: bool = false
+    pub start: str = ""
+    pub through: str = ""
+    pub reset: str = ""
 }
 
 pub struct RefreshResult {

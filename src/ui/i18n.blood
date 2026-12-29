@@ -29,6 +29,10 @@ pub enum UiMsg {
     CloseSettings,
     SetProxyMode(app.state.ProxyMode),
     ToggleSkydive,
+    ToggleSharing,
+    SharingHelp,
+    CloseSharingHelp,
+    ToggleWorkCorrection,
     ToggleAgThirdParty,
     SetAlertPreset(u64, u64),
     SetBaseline(f64),
@@ -71,6 +75,8 @@ pub struct UiState {
     pub tray_active: bool = false
     pub cache_reset_notice: bool = false
     pub config_dirty: bool = false
+    pub sharing_dirty: bool = false
+    pub sharing_help: bool = false
     pub refresh_requested: bool = false
     pub refresh_manual: bool = false
     pub reset_requested: bool = false
@@ -82,6 +88,7 @@ pub struct UiState {
 
 /// Retain only the dashboard scroll position while its native scene is closed.
 pub fn UiState.show_dashboard(mut s: UiState, visible: bool) {
+    s.sharing_help = false
     if visible {
         s.page = .Dashboard
     } else {
@@ -209,6 +216,7 @@ priv fn label_cycle_reason(lang: app.state.Lang, reason: str) -> str {
         "费率不全" => t(lang, "费率不全", "Missing rates")
         "混合模型" => t(lang, "混合模型", "Mixed models")
         "分段估算" => t(lang, "分段估算", "Segmented")
+        "混用估算" => t(lang, "混用估算", "Shared est.")
         "消耗不足" => t(lang, "消耗不足", "Low usage")
         "不可外推" => t(lang, "不可外推", "No estimate")
         "进行中" | "Active" => t(lang, "进行中", "Active")
@@ -303,6 +311,12 @@ priv fn set_hud_open(mut s: UiState, visible: bool) {
 
 /// Shared UI state transition handler used by both `main.blood` and headless `ui_tests.blood`.
 pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
+    if s.sharing_help {
+        match msg {
+            .CloseSharingHelp | .CloseSettings | .WindowClosed(_) | .Quit | .AutoRefresh | .TickOdometer | .HideScroll(_) => {}
+            _ => return
+        }
+    }
     match msg {
         .Refresh => {
             s.snap.refreshing = !s.snap.is_demo
@@ -334,6 +348,11 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
             s.bump_rev()
         }
         .CloseSettings => {
+            if s.sharing_help {
+                s.sharing_help = false
+                s.bump_rev()
+                return
+            }
             s.page = .Dashboard
             s.cache_reset_notice = false
             s.bump_rev()
@@ -346,6 +365,24 @@ pub fn update_ui_state(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>
         .ToggleSkydive => {
             s.snap.config.skydive_enabled = !s.snap.config.skydive_enabled
             s.config_dirty = !s.snap.is_demo
+            s.bump_rev()
+        }
+        .ToggleSharing => {
+            if s.info.sharing.enabled {
+                s.info.sharing = store.work.Preferences {}
+            } else {
+                s.info.sharing.enabled = true
+                s.sharing_help = true
+            }
+            s.sharing_dirty = !s.snap.is_demo
+            s.bump_rev()
+        }
+        .SharingHelp => { s.sharing_help = true; s.bump_rev() }
+        .CloseSharingHelp => { s.sharing_help = false; s.bump_rev() }
+        .ToggleWorkCorrection => {
+            if !s.info.sharing.enabled || s.info.local_codex || s.info.work.owner.is_empty() { return }
+            s.info.sharing.toggle(s.info.work.owner)
+            s.sharing_dirty = !s.snap.is_demo
             s.bump_rev()
         }
         .ToggleAgThirdParty => {

@@ -24,6 +24,7 @@ pub struct AppService {
     codex_marker: Option<str> = .None
     api_week: core.cycles.CodexHistory = core.cycles.CodexHistory {}
     chat_activity: Vec<core.cycles.ChatActivity> = []
+    work: store.work.Account = store.work.Account {}
     check_saved_pairs: bool = false
     pub codex_only: Vec<core.types.TimeInterval> = []
     claude_marker: Option<str> = .None
@@ -41,6 +42,7 @@ pub fn AppService.init_with_paths(config_path: str, ledger_path: str) -> AppServ
     let config: app.state.AppConfig = store.config.load_config(config_path)
     let ledger: store.snapshot.PersistedLedger = store.snapshot.load_ledger(ledger_path)
     AppService {
+        info: app.state.RuntimeInfo { sharing: store.work.load_prefs(ledger_path), ..app.state.RuntimeInfo {} },
         config_path: config_path.clone(),
         ledger_path: ledger_path.clone(),
         config,
@@ -109,6 +111,7 @@ pub fn AppService.reset_cache(mut svc: AppService) needs { std.sys.Fs } {
     if !svc.info.local_codex {
         let _removed: bool = store.snapshot.reset_ledger(svc.ledger_path)
         store.weekly.clear(svc.ledger_path)
+        store.work.clear(svc.ledger_path)
     }
     svc.ledger = store.snapshot.PersistedLedger {}
     svc.last_save = .Failed
@@ -116,6 +119,8 @@ pub fn AppService.reset_cache(mut svc: AppService) needs { std.sys.Fs } {
     svc.pin_auth = ""
     svc.api_week = core.cycles.CodexHistory {}
     svc.chat_activity = []
+    svc.work = store.work.Account {}
+    svc.info.work = app.state.WorkView {}
     svc.codex_schedule = hemoquota.net.CodexPollSchedule {}
     svc.claude_schedule = hemoquota.net.ClaudePollSchedule {}
     svc.last_codex_res = .None
@@ -703,6 +708,10 @@ pub fn AppService.refresh(
         }
         if allowed {
             let usage_res: hemoquota.net.CodexUsageResult = hemoquota.net.fetch_codex_usage(creds, p_mode, now_ms)
+            if usage_res.usage is .Some(u) && !u.account_hash.is_empty() && owner.is_some() && owner != .Some(u.account_hash.clone()) {
+                usage_res.usage = .None
+                usage_res.status = .Unauthorized
+            }
             svc.codex_schedule.record_result(now_ms, usage_res.status, usage_res.retry_after_ms, marker)
             if usage_res.usage is .Some(u) && svc.api_week.account_hash.is_some() {
                 record_api_week(mut svc, u, now_ms)
@@ -712,6 +721,8 @@ pub fn AppService.refresh(
             svc.last_reset_res = .Some(hemoquota.net.fetch_codex_reset_credits(creds, p_mode))
         }
     }
+
+    refresh_work(mut svc, codex_creds, owner, p_mode, now_ms)
 
     // 4. Optional Skydive refresh.
     if svc.config.codex_enabled && svc.config.skydive_enabled {
@@ -950,12 +961,15 @@ pub fn AppService.refresh(
     snap.last_scan_ms = timer.elapsed_ms()
 
     svc.ledger.saved_at_ms = now_ms
-    svc.ledger.last_snapshot = .Some(snap.clone())
+    // Never paint a previous account's calibrated estimates before identifying the login.
+    svc.ledger.last_snapshot = if svc.info.sharing.enabled { .None } else { .Some(snap.clone()) }
     let saved: store.snapshot.SaveStatus = try {
         store.snapshot.save_ledger(svc.ledger_path, svc.ledger)?
     } catch {
         std.sys.IoError { .. } => .Failed
     }
+    // In-process pin refreshes still need the other providers' current view.
+    if svc.info.sharing.enabled { svc.ledger.last_snapshot = .Some(snap.clone()) }
     svc.last_save = saved
     svc.info.ledger_error = saved == .Failed || saved == .TooLarge
     svc.info.compact = saved == .Compact
@@ -989,8 +1003,10 @@ priv fn scan_codex_logs(mut svc: AppService, codex_home: str, now_ms: i64) -> (u
 } {
     let speed_changes = 0u64
     // 1. Poll Codex speed tags from logs_2.sqlite (gracefully no-ops if DLL or DB absent).
+    svc.chat_activity = if svc.config.codex_enabled && svc.info.sharing.enabled {
+        ingest.chat_activity.read(codex_home)
+    } else { [] }
     if svc.config.codex_enabled {
-        svc.chat_activity = ingest.chat_activity.read(codex_home)
         let logs_db: str = std.path.join(codex_home, "logs_2.sqlite")
         speed_changes = ingest.speed_journal.poll_speed_journal(mut svc.ledger.speed_journal, logs_db)
     }
@@ -1081,7 +1097,13 @@ priv fn scan_codex_logs(mut svc: AppService, codex_home: str, now_ms: i64) -> (u
     (scan_total, scan_cached)
 }
 
-priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_home: str, now_ms: i64) needs { std.sys.Clock } {
+priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_home: str, captured_ms: i64) needs { std.sys.Clock } {
+    // A refresh can straddle the weekly reset while waiting for the network.
+    // Expire the old meter and select its reports at the same instant.
+    let now_ms = if svc.info.sharing.allows(svc.work.owner) {
+        std.num.max<i64>(captured_ms, std.sys.Clock.wall().ns / 1_000_000)
+    } else { captured_ms }
+    snap.now_ms = now_ms
     let active_acct_hash = svc.pin_account.clone()
     let active_auth_hash = svc.pin_auth.clone()
     // Compare actual capture times. The latest observation can be in the logs.
@@ -1287,6 +1309,7 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
         histories.push(std.mem.take(mut svc.ledger.checkpoints[i].history))
     }
     let active_reset_opt: Option<i64> = if codex_7d_reset > now_ms { .Some(codex_7d_reset) } else { .None }
+    let work_reports = select_work_report(mut svc, display_account, codex_plan_raw, codex_7d_reset, now_ms)
     let account_summaries: Vec<core.account_estimate.AccountPlanSummary> = core.account_estimate.group_accounts(
         histories.view_of(),
         display_account,
@@ -1295,7 +1318,8 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
         sky_by_acct,
         svc.chat_activity.view_of(),
         svc.codex_only.view_of(),
-        svc.info.local_codex,
+        core.account_estimate.ReplayOptions { local_only: svc.info.local_codex, sharing: svc.info.sharing.enabled },
+        work_reports.view_of(),
     )
     for i in 0..histories.len() {
         svc.ledger.checkpoints[i].history = std.mem.take(mut histories[i])
@@ -1316,8 +1340,12 @@ priv fn fill_codex(mut svc: AppService, mut snap: app.state.AppSnapshot, codex_h
             !est.weeks.is_empty() && est.weeks[0].active &&
             core.types.abs_diff_i64(est.weeks[0].end_ms, codex_7d_view.resets_at_ms) <= 10_000 {
             if pin_owner { api.readings.group = .Some(ai) }
-            if est.weeks[0].shared is .Some(fit) {
+            if est.weeks[0].shared is .Some(fit) && (fit.work_bp == 0.0 ||
+                (svc.info.work.report.is_some() && est.weeks[0].end_ms == codex_7d_view.resets_at_ms)) {
                 apply_shared_week(mut codex_7d_view, fit, est.weeks[0].pct)
+                if fit.work_bp > 0.0 && codex_7d_view.approximate && codex_7d_view.est_full_c == fit.full {
+                    svc.info.work.applied = true
+                }
             }
             // Keep the eligible live trend point in sync without feeding it to closed-week learning.
             if weekly_usd.is_some() && est.weeks[0].estimate_c.is_some() {

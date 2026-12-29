@@ -590,11 +590,20 @@ pub fn replay_weeks(
         // session has advanced. Preserve a display fit only across that
         // specific repeat. The partial flag still excludes it from learning.
         let repeated = dropped && !late && repeated_level(last_s, weeks[idx].group.view_of(), histories, indexes)
-        if (measurements.local_only || !measurements.chats.is_empty() || !measurements.confirmed.is_empty()) &&
+        if (measurements.estimate_background || !measurements.chats.is_empty() || !measurements.confirmed.is_empty() ||
+            !measurements.reports.is_empty()) &&
             (!dropped || repeated) && last_s.last_ms <= now_ms &&
             (pct >= 5.0 || repeated) && pct <= 100.0 && pct == std.f64.round(pct) {
-            if shared_fit(weeks[idx], all_usage.view_of()[first_bucket..cursor],
-                histories, start_ms, end_ms, business, measurements) is .Some(fit) {
+            let buckets = all_usage.view_of()[first_bucket..cursor]
+            let estimate = shared_fit(weeks[idx], buckets, histories, start_ms, end_ms, business, measurements)
+            if !partial && !measurements.reports.is_empty() && (is_active || end_ms <= now_ms) {
+                // Include the preceding request to detect a disputed start.
+                let check_from = if first_bucket == 0 { 0u64 } else { first_bucket - 1 }
+                estimate = work_calibration(estimate, measurements.reports.view_of(),
+                    core.account_estimate.normalize_plan(plan), start_ms, end_ms,
+                    all_usage.view_of()[check_from..cursor], histories, business, pct)
+            }
+            if estimate is .Some(fit) {
                 measurements.fits.insert(reset_ms, fit)
             }
         }

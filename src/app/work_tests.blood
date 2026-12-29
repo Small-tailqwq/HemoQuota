@@ -1,0 +1,414 @@
+namespace app.service
+
+priv const TODAY: i64 = 1_798_070_400_000
+priv const REPORT_BODY: str = r#"{"coverage_complete":false,"approximate":true,"data_as_of":"2026-12-24T00:00:00Z","periods":[{"window_minutes":10080,"plan_type":"Pro 100","starts_at":"2026-12-22T00:00:00Z","ends_at":"2026-12-29T00:00:00Z","accounting_complete":true,"used_basis_points":3000,"breakdowns":[{"dimension":"model","rows":[{"key":"work_mobile","basis_points":3000}]},{"dimension":"surface","rows":[{"key":"work_web","basis_points":400},{"key":"work_mobile","basis_points":150},{"key":"work_desktop","basis_points":50},{"key":"desktop_app","basis_points":2400}]}]},{"window_minutes":300},{"window_minutes":10080,"accounting_complete":false}]}"#
+
+priv fn report_rows() -> Vec<core.work.Report> {
+    hemoquota.net.parse_work_history(REPORT_BODY, "alice", TODAY + 5000) ?? []
+}
+
+priv layer WorkFixture: hemoquota.ffi.HttpClient {
+    fn get(url: str, headers_blob: str, proxy_mode: u32, timeout_ms: u32, max_bytes: u64)
+        -> hemoquota.ffi.HttpResponse fails { hemoquota.ffi.HttpError } {
+        assert url == "https://chatgpt.com/backend-api/wham/usage/plan_limit_history?days=7"
+        assert headers_blob.contains("ChatGPT-Account-Id: alice") && headers_blob.contains("Bearer demo")
+        assert proxy_mode == hemoquota.ffi.HQ_PROXY_STRICT_LOCAL && timeout_ms > 0 && max_bytes > 0
+        if headers_blob.contains("demo-fail") { fail hemoquota.ffi.HttpError.Timeout }
+        let body = if headers_blob.contains("demo-midday") {
+            REPORT_BODY.replace("22T00:00:00Z", "17T11:00:00+08:00").replace("29T00:00:00Z", "24T11:00:00+08:00")
+        } else { REPORT_BODY.clone() }
+        hemoquota.ffi.HttpResponse { status: 200, body, retry_after_sec: 0 }
+    }
+    fn probe_local_proxy(url: str) -> Option<str> { let _ = url; .None }
+    fn pid_is_alive(pid: u32) -> bool { let _ = pid; false }
+    fn post_local(port: u32, use_https: bool, path: str, csrf_token: str, body: str, timeout_ms: u32, max_bytes: u64)
+        -> hemoquota.ffi.HttpResponse fails { hemoquota.ffi.HttpError } {
+        let _ = (port, use_https, timeout_ms, max_bytes)
+        let _ = path
+        let _ = csrf_token
+        let _ = body
+        fail hemoquota.ffi.HttpError.BadArg
+    }
+}
+
+test "Work report: network gate, UTC rollover, failure and account switch" {
+    provide { std.sys.MemFs, WorkFixture } {
+        let svc = AppService.init_with_paths("/cfg", "/ledger")
+        let key = ingest.codex_scanner.hash_creator_account("alice")
+        let auth = hemoquota.net.CodexCredentials {
+            access_token: "demo", account_id: .Some("alice"), auth_identity_hash: key.clone(),
+            base_url: hemoquota.net.CODEX_DEFAULT_BASE_URL.clone(), custom_base_url_valid: true,
+        }
+        let mode = hemoquota.ffi.HQ_PROXY_STRICT_LOCAL
+        let usage = weekly_payload(30.0)
+        usage.windows[0].resets_at_ms = .Some(TODAY + 5 * core.types.DAY_MS)
+        usage.account_hash = key.clone()
+        svc.last_codex_res = .Some(hemoquota.net.CodexUsageResult {
+            status: .Ok, usage: .Some(usage), http_status: 200, retry_after_ms: 0, detail: "",
+        })
+        refresh_work(mut svc, .Some(auth.clone()), .Some(key.clone()), mode, TODAY)
+        assert svc.work.rows.is_empty() && !std.sys.Fs.exists("/codex-work.json")?
+        svc.info.sharing.enabled = true
+        refresh_work(mut svc, .Some(auth.clone()), .Some(key.clone()), mode, TODAY)
+        assert svc.work.rows.is_empty() && !std.sys.Fs.exists("/codex-work.json")?
+        svc.info.sharing.toggle(key)
+        refresh_work(mut svc, .Some(auth.clone()), .Some(key.clone()), mode, TODAY + 1000)
+        assert svc.work.rows.len() == 1 && svc.work.next_ms == TODAY + core.types.DAY_MS
+        auth.access_token = "demo-fail"
+        refresh_work(mut svc, .Some(auth.clone()), .Some(key.clone()), mode, TODAY + core.types.DAY_MS - 1)
+        assert !svc.info.work.failed && svc.work.rows.len() == 1
+        refresh_work(mut svc, .Some(auth.clone()), .Some(key.clone()), mode, TODAY + core.types.DAY_MS)
+        assert svc.info.work.failed && svc.work.rows.len() == 1
+        assert svc.work.next_ms == TODAY + core.types.DAY_MS + 10_800_000
+        refresh_work(mut svc, .Some(auth.clone()), .Some("bob"), mode, TODAY + core.types.DAY_MS)
+        assert !svc.info.work.verified && svc.work.rows.is_empty() && svc.info.work.report.is_none()
+        let cached = std.sys.Fs.read_text("/codex-work.json")?
+        assert !cached.contains("alice") && !cached.contains("demo")
+        auth.access_token = "demo"
+        let later = TODAY + core.types.DAY_MS * 2
+        refresh_work(mut svc, .Some(auth.clone()), .Some(key.clone()), mode, later)
+        assert !svc.info.work.failed && svc.work.next_ms == later + 10_800_000
+        assert svc.work.rows.len() == 1 && svc.work.rows[0].through_ms == TODAY
+        let other = ingest.codex_scanner.hash_creator_account("bob")
+        svc.info.sharing.toggle(other)
+        refresh_work(mut svc, .Some(auth.clone()), .Some(other), mode, later)
+        assert !svc.info.work.verified && svc.work.rows.is_empty()
+        svc.info.local_codex = true
+        refresh_work(mut svc, .Some(auth), .Some(key), mode, TODAY + core.types.DAY_MS * 2)
+        assert svc.work.rows.is_empty() && !svc.info.work.failed
+    }
+}
+
+test "Work report: a complete UTC day cannot postpone the next check past a mid-day reset" {
+    provide { std.sys.MemFs, WorkFixture, DateClock(8 * 3600) } {
+        let svc = AppService.init_with_paths("/cfg", "/ledger")
+        let key = ingest.codex_scanner.hash_creator_account("alice")
+        let login = hemoquota.net.CodexCredentials {
+            access_token: "demo-midday", account_id: .Some("alice"), auth_identity_hash: key.clone(),
+            base_url: hemoquota.net.CODEX_DEFAULT_BASE_URL.clone(), custom_base_url_valid: true,
+        }
+        let end = TODAY + 3 * 3_600_000
+        let usage = weekly_payload(30.0)
+        usage.windows[0].resets_at_ms = .Some(end)
+        usage.account_hash = key.clone()
+        svc.last_codex_res = .Some(hemoquota.net.CodexUsageResult {
+            status: .Ok, usage: .Some(usage), http_status: 200, retry_after_ms: 0, detail: "",
+        })
+        svc.info.sharing = store.work.Preferences { enabled: true, accounts: [key.clone()] }
+        refresh_work(mut svc, .Some(login), .Some(key.clone()), hemoquota.ffi.HQ_PROXY_STRICT_LOCAL, TODAY)
+        assert svc.work.next_ms == end && store.work.load_cache("/ledger").select(key, TODAY).next_ms == end
+        let before = select_work_report(mut svc, .Some(key.clone()), "pro100", end, end - 1)
+        assert before.len() == 1 && svc.info.work.times.reset == "12/24 11:00:00"
+        let after = select_work_report(mut svc, .Some(key), "pro100", end, end)
+        assert after.len() == 1 && svc.info.work.report.is_none() && svc.info.work.times.reset.is_empty()
+    }
+}
+
+test "Work report: use only weekly surface basis points through the UTC cutoff" {
+    let rows = report_rows()
+    assert rows.len() == 1
+    let r = rows[0]
+    assert r.work_bp == 600.0 && r.used_bp == 3000.0 && r.plan == "pro100"
+    assert r.through_ms == TODAY && r.start_ms == TODAY - 2 * core.types.DAY_MS
+    assert core.work.day_points(rows.view_of(), r).is_none()
+    let day = core.work.Report { through_ms: TODAY - core.types.DAY_MS, work_bp: 150.0, used_bp: 1000.0, ..r.clone() }
+    assert core.work.day_points([day.clone()], r) == .Some(450.0)
+    assert core.work.day_points([core.work.Report { work_bp: 610.0, ..day.clone() }], r).is_none()
+    assert core.work.day_points([core.work.Report { plan: "plus", ..day.clone() }], r).is_none()
+    assert core.work.day_points([core.work.Report { end_ms: r.end_ms - 90_000, ..day }], r).is_none()
+    assert hemoquota.net.parse_work_history(REPORT_BODY, "", TODAY).is_none()
+    assert hemoquota.net.parse_work_history(REPORT_BODY, "alice", TODAY - 1).is_none()
+    let wrong = REPORT_BODY.replace(r#""coverage_complete""#, r#""account_id":"bob","coverage_complete""#)
+    assert hemoquota.net.parse_work_history(wrong, "alice", TODAY).is_none()
+    for (from, to) in [("work_web","work_mobile"), ("2400","200"), ("24T00","23T22"),
+                       ("10080","300"), ("true,\"used_basis_points\"", "false,\"used_basis_points\"")] {
+        let result = hemoquota.net.parse_work_history(REPORT_BODY.replace(from, to), "alice", TODAY) ?? []
+        assert result.is_empty()
+    }
+}
+
+test "Work report: only equal instants identify a cycle across time zones" {
+    let body = REPORT_BODY.replace("22T00:00:00Z", "21T17:00:00-07:00")
+        .replace("29T00:00:00Z", "29T08:00:00+08:00")
+        .replace("24T00:00:00Z", "24T05:45:00+05:45")
+    let rows = hemoquota.net.parse_work_history(body, "alice", TODAY) ?? []
+    assert rows == report_rows()
+    let r = rows[0]
+    assert r.current("pro100", r.end_ms, r.end_ms - 1)
+    assert !r.current("pro100", r.end_ms, r.end_ms)
+    assert !r.current("pro100", r.end_ms, TODAY - 1)
+    for shift in [-60_000i64, -1, 1, 60_000] {
+        assert !r.current("pro100", r.end_ms + shift, TODAY)
+        let b = core.work.Report {
+            start_ms: r.start_ms + shift, end_ms: r.end_ms + shift, through_ms: TODAY - core.types.DAY_MS,
+            work_bp: 120.0, used_bp: 1000.0, ..r.clone()
+        }
+        assert core.work.day_points([b], r).is_none()
+    }
+    let relative = r#"{"rate_limit":{"secondary_window":{"window_minutes":10080,"used_percent":30,"reset_after_seconds":432000}}}"#
+    let .Some(usage) = hemoquota.net.parse_codex_usage_json(relative, TODAY) else { assert false; return }
+    assert usage.windows[0].resets_at_ms == .Some(r.end_ms) && work_reset(usage, TODAY) == 0
+}
+
+test "Work report: preserve fractional charges and restrict clock slack to the declared boundary" {
+    let body = REPORT_BODY.replace(r#""coverage_complete""#, r#""boundary_tolerance_seconds":60,"coverage_complete""#)
+        .replace("22T00:00:00Z", "21T23:59:59.673000Z")
+        .replace("29T00:00:00Z", "28T23:59:59.673000Z")
+        .replace(":3000", ":3000.3751").replace(":400}", ":400.3751}")
+    let rows = hemoquota.net.parse_work_history(body, "alice", TODAY) ?? []
+    assert rows.len() == 1
+    let r = rows[0]
+    let reset = TODAY + 5 * core.types.DAY_MS
+    assert near(r.used_bp, 3000.3751) && near(r.work_bp, 600.3751)
+    assert r.current("pro100", reset, TODAY) && r.current("pro100", r.end_ms + 60_000, TODAY)
+    assert !r.current("pro100", r.end_ms + 60_001, TODAY)
+    assert !r.current("pro100", reset + 3_600_000, TODAY)
+    assert !r.current("plus", reset, TODAY)
+    assert r.covers("pro100", reset - core.cycles.WEEK_MS, TODAY)
+    assert !r.covers("pro100", reset - core.cycles.WEEK_MS, TODAY - 1)
+    let capped = hemoquota.net.parse_work_history(body.replace(":60,", ":3600,"), "alice", TODAY) ?? []
+    assert capped.len() == 1 && capped[0].tolerance_ms == 60_000
+    let tiny = body.replace(":400.3751}", ":0.3751}").replace(":2400}", ":2800}")
+    let small = hemoquota.net.parse_work_history(tiny, "alice", TODAY) ?? []
+    assert small.len() == 1 && near(small[0].work_bp, 200.3751)
+    let cache = store.work.Cache {}
+    let acct = store.work.Account { owner: "alice" }
+    acct.merge(rows.view_of(), TODAY)
+    cache.put(acct)
+    provide { std.sys.MemFs } {
+        assert store.work.save_cache("/data/ledger", cache)
+        let saved = store.work.load_cache("/data/ledger").select("alice", TODAY)
+        assert saved.rows == rows
+    }
+}
+
+priv layer TransitionClock(change: i64, missing: bool): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: change * 1_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if t.ns / 1_000_000 < change { return -8 * 3600 }
+        if missing { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        -7 * 3600
+    }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "Work report: local dates use each instant's offset and fall back to UTC together" {
+    let day = ingest.codex_scanner.parse_rfc3339_ms("2026-03-08T00:00:00Z") ?? 0
+    let change = day + 10 * 3_600_000
+    let end = ingest.codex_scanner.parse_rfc3339_ms("2026-03-14T12:34:56Z") ?? 0
+    provide { TransitionClock(change, false) } {
+        let times = work_times(day, day + core.types.DAY_MS, end)
+        assert times.local && times.start == "03/07 16:00" && times.through == "03/08 17:00"
+        assert times.reset == "03/14 05:34:56"
+    }
+    provide { TransitionClock(change, true) } {
+        let times = work_times(day, day + core.types.DAY_MS, end)
+        assert !times.local && times.start == "03/08 00:00" && times.through == "03/09 00:00"
+        assert times.reset == "03/14 12:34:56"
+    }
+}
+
+test "Work report: local approval, retries and revisions stay with the signed-in account" {
+    provide { std.sys.MemFs } {
+        let path = "/data/ledger.bin"
+        let p = store.work.load_prefs(path)
+        assert !p.enabled && !p.allows("alice")
+        p.enabled = true
+        p.toggle("alice")
+        assert store.work.save_prefs(path, p)
+        let prefs = store.work.load_prefs(path)
+        assert prefs.allows("alice") && !prefs.allows("bob") && !prefs.allows("")
+        let c = store.work.Cache {}
+        let a = c.select("alice", TODAY)
+        let rows = report_rows()
+        a.merge(rows.view_of(), TODAY)
+        a.merge(rows.view_of(), TODAY)
+        a.next_ms = TODAY + 1000
+        c.put(a)
+        assert store.work.save_cache(path, c)
+        let cached = store.work.load_cache(path)
+        let other = cached.select("bob", TODAY)
+        assert other.rows.is_empty() && other.next_ms == 0
+        let same = cached.select("alice", TODAY)
+        assert same.rows.len() == 1 && same.next_ms == TODAY + 1000
+        assert cached.select("alice", TODAY + 15 * core.types.DAY_MS).rows.is_empty()
+        let svc = AppService.init_with_paths("/data/config", path)
+        assert svc.info.sharing.allows("alice")
+        svc.reset_cache()
+        assert store.work.load_cache(path).accounts.is_empty()
+        assert store.work.load_prefs(path).allows("alice")
+        svc.update_sharing(store.work.Preferences {})
+        assert !store.work.load_prefs(path).allows("alice")
+    }
+}
+
+priv fn work_meter(reset: i64, pct: f64) -> Option<hemoquota.net.CodexUsageResult> {
+    let usage = weekly_payload(pct)
+    usage.account_hash = "alice"
+    usage.windows[0].resets_at_ms = .Some(reset)
+    .Some(hemoquota.net.CodexUsageResult {
+        status: .Ok, usage: .Some(usage), http_status: 200, retry_after_ms: 0, detail: "",
+    })
+}
+
+test "Work report: a refresh that finishes at reset cannot republish the expired meter" {
+    let r = report_rows()[0].clone()
+    provide { std.sys.MemFs, TransitionClock(r.end_ms, false) } {
+        let svc = AppService.init_with_paths("/cfg", "/ledger")
+        svc.pin_account = .Some("alice")
+        svc.info.sharing = store.work.Preferences { enabled: true, accounts: ["alice"] }
+        svc.info.work = app.state.WorkView { owner: "alice", verified: true, report: .Some(r.clone()), applied: true }
+        svc.work = store.work.Account { owner: "alice", rows: [r.clone()] }
+        svc.last_codex_res = work_meter(r.end_ms, 30.0)
+        let snap = app.state.AppSnapshot {}
+        fill_codex(mut svc, mut snap, "/home", r.end_ms - 1)
+        assert snap.now_ms == r.end_ms && !snap.codex_7d.active
+        assert svc.info.work.report.is_none() && !svc.info.work.applied
+    }
+}
+
+test "Work report: delayed charges stay on their side of a scheduled or early reset" {
+    provide { std.sys.MemFs, DateClock(8 * 3600) } {
+        for advance in [0i64, core.types.DAY_MS] {
+            let svc = AppService.init_with_paths("/cfg", "/ledger")
+            let cut = TODAY - 5 * 3_600_000 + 17_000
+            let deadline = cut + core.cycles.WEEK_MS
+            svc.pin_account = .Some("alice")
+            svc.info.sharing = store.work.Preferences { enabled: true, accounts: ["alice"] }
+            svc.info.work = app.state.WorkView { owner: "alice", verified: true }
+            svc.last_codex_res = work_meter(deadline, 20.0)
+            let old = empty_week()
+            old.live_7d_reset_ms = cut + advance
+            let start = old.live_7d_reset_ms - core.cycles.WEEK_MS
+            old.live_7d_ts_ms = start
+            week_tick(mut old, 0.0, 0)
+            old.live_7d_ts_ms = cut - 5001
+            week_tick(mut old, 30.0, 2400)
+            let next = empty_week()
+            next.live_7d_reset_ms = deadline
+            next.live_7d_ts_ms = cut - 5000
+            week_tick(mut next, 0.0, 1)
+            week_tick(mut next, 20.0, 1199)
+            svc.ledger.checkpoints = [move old, move next]
+            let closed = core.work.Report {
+                plan: "pro100", start_ms: start, end_ms: cut, through_ms: cut, used_bp: 3000.0, work_bp: 600.0,
+            }
+            let current = core.work.Report {
+                plan: "pro100", start_ms: cut, end_ms: deadline, through_ms: TODAY, used_bp: 2000.0, work_bp: 500.0,
+            }
+            let snap = app.state.AppSnapshot {}
+            svc.work = store.work.Account { owner: "alice", rows: [closed] }
+            fill_codex(mut svc, mut snap, "/home", TODAY + 1000)
+            assert svc.info.work.report.is_none() && !svc.info.work.applied
+            let past = snap.codex_estimate.points[0]
+            assert !past.is_active && past.end_ms == cut && past.early_reset == (advance > 0)
+            assert past.used_c == 2400.0 && past.estimate_c == .Some(10000.0)
+            assert snap.codex_7d.start_ms == cut && snap.codex_7d.used_c == 1200.0
+            assert snap.codex_7d.est_full_c == .Some(6000.0)
+            svc.work.rows.push(core.work.Report { start_ms: cut + 1, ..current.clone() })
+            fill_codex(mut svc, mut snap, "/home", TODAY + 2000)
+            assert svc.info.work.reset_unconfirmed && svc.info.work.report.is_none()
+            assert snap.codex_7d.est_full_c == .Some(6000.0)
+            svc.work.rows.push(current.clone())
+            fill_codex(mut svc, mut snap, "/home", TODAY + 3000)
+            assert !svc.info.work.reset_unconfirmed && svc.info.work.applied && svc.info.work.daily_bp.is_none()
+            assert svc.info.work.times.start == "12/24 03:00:17" && svc.info.work.times.through == "12/24 08:00"
+            assert svc.info.work.times.reset == "12/31 03:00:17"
+            assert snap.codex_7d.est_full_c == .Some(8000.0) && snap.codex_7d.used_c == 1200.0
+            assert snap.codex_estimate.points[0].estimate_c == .Some(10000.0)
+            svc.last_codex_res = work_meter(deadline + 1, 20.0)
+            fill_codex(mut svc, mut snap, "/home", TODAY + 4000)
+            assert svc.info.work.reset_unconfirmed && !svc.info.work.applied && svc.info.work.report.is_none()
+            assert snap.codex_7d.est_full_c == .Some(6000.0)
+        }
+    }
+}
+
+test "Work report: fractional Work shifts only the matched prefix before an early reset" {
+    provide { std.sys.MemFs, DateClock(8 * 3600) } {
+        let svc = AppService.init_with_paths("/cfg", "/ledger")
+        let deadline = TODAY + 5 * core.types.DAY_MS
+        let start = deadline - core.cycles.WEEK_MS
+        let cut = TODAY + 1_800_000
+        let snap = app.state.AppSnapshot {}
+        let cp = empty_week()
+        cp.live_7d_reset_ms = deadline
+        cp.live_7d_ts_ms = start + 10_000
+        week_tick(mut cp, 0.0, 0)
+        week_tick(mut cp, 30.0, 2400)
+        svc.pin_account = .Some("alice")
+        svc.info.sharing = store.work.Preferences { enabled: true, accounts: ["alice"] }
+        svc.info.work = app.state.WorkView { owner: "alice", verified: true }
+        svc.last_codex_res = work_meter(deadline + 1000, 30.0)
+        svc.ledger.checkpoints = [move cp]
+        let r = core.work.Report {
+            plan: "pro100", start_ms: start - 7300, end_ms: deadline - 7300, through_ms: TODAY,
+            tolerance_ms: 60_000, used_bp: 3000.375, work_bp: 600.375,
+        }
+        svc.work = store.work.Account { owner: "alice", rows: [r] }
+        fill_codex(mut svc, mut snap, "/home", TODAY + 5000)
+        assert svc.info.work.applied && snap.codex_7d.est_full_c == .Some(10000.0)
+        assert near(snap.codex_7d.remaining_c ?? 0.0, 6999.625)
+        let next = empty_week()
+        next.live_7d_reset_ms = cut + core.cycles.WEEK_MS
+        next.live_7d_ts_ms = cut
+        week_tick(mut next, 0.0, 0)
+        week_tick(mut next, 10.0, 500)
+        svc.last_codex_res = work_meter(next.live_7d_reset_ms, 10.0)
+        svc.ledger.checkpoints.push(move next)
+        fill_codex(mut svc, mut snap, "/home", cut + 20_000)
+        assert svc.info.work.report.is_none() && !svc.info.work.applied
+        assert !svc.info.work.reset_unconfirmed && svc.info.work.times.through == "12/24 08:00"
+        assert snap.codex_estimate.points[0].estimate_c == .Some(10000.0)
+        assert snap.codex_7d.est_full_c == .Some(5000.0)
+        // A priced request between the two starts makes prefix pairing unsafe.
+        core.cycles.add_history_usage(mut svc.ledger.checkpoints[0].history, start - 1,
+            "gpt-6.3-astra", .Standard, 0, 0, 1000, 0.04, false)
+        fill_codex(mut svc, mut snap, "/home", cut + 30_000)
+        assert snap.codex_estimate.points[0].estimate_c == .Some(8000.0)
+        assert snap.codex_7d.est_full_c == .Some(5000.0)
+    }
+}
+
+test "Work report: fix proportional background once without repricing today's local requests" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let svc = AppService.init_with_paths("/cfg", "/ledger")
+        let r = report_rows()[0].clone()
+        svc.pin_account = .Some("alice")
+        svc.info.sharing = store.work.Preferences { enabled: true, accounts: ["alice"] }
+        svc.info.work = app.state.WorkView { owner: "alice", verified: true }
+        let cp = empty_week()
+        cp.live_7d_reset_ms = r.end_ms
+        cp.live_7d_ts_ms = r.start_ms
+        week_tick(mut cp, 0.0, 0)
+        for i in 1u64..31 {
+            if i % 3 == 1 { cp.live_7d_ts_ms += 60_000 }
+            week_tick(mut cp, i.to_f64(), 80)
+        }
+        svc.chat_activity = [core.cycles.ChatActivity { owner: "alice", created: r.start_ms + 5000, updated: cp.live_7d_ts_ms }]
+        svc.ledger.checkpoints = [move cp]
+        let snap = app.state.AppSnapshot {}
+        fill_codex(mut svc, mut snap, "/home", TODAY + 1000)
+        assert near(snap.codex_7d.est_full_c ?? 0.0, 8000.0)
+        svc.work = store.work.Account { owner: "alice", rows: [r.clone()] }
+        svc.last_codex_res = work_meter(r.end_ms, 30.0)
+        fill_codex(mut svc, mut snap, "/home", TODAY + 1000)
+        assert snap.codex_7d.est_full_c == .Some(10000.0) && snap.codex_7d.used_c == 2400.0
+        assert snap.codex_7d.remaining_c == .Some(7000.0)
+        assert svc.info.work.applied && svc.info.work.daily_bp.is_none()
+        core.cycles.add_history_usage(mut svc.ledger.checkpoints[0].history, TODAY,
+            "gpt-6.3-astra", .Standard, 0, 0, 3000, 0.12, false)
+        fill_codex(mut svc, mut snap, "/home", TODAY + 2000)
+        assert snap.codex_7d.est_full_c == .Some(10000.0) && snap.codex_7d.used_c == 2403.0
+        assert snap.codex_7d.remaining_c == .Some(6997.0)
+        assert snap.codex_7d.used_pct == 30.0
+        svc.work.rows[0].plan = "plus"
+        fill_codex(mut svc, mut snap, "/home", TODAY + 3000)
+        assert !svc.info.work.applied && svc.info.work.report.is_none()
+        svc.work = store.work.Account { owner: "bob", rows: [r.clone()] }
+        fill_codex(mut svc, mut snap, "/home", TODAY + 4000)
+        assert !svc.info.work.applied && svc.info.work.report.is_none()
+        assert near(snap.codex_7d.est_full_c ?? 0.0, 8000.0)
+    }
+}

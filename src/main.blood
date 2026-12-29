@@ -28,6 +28,8 @@ priv struct CliOpts {
     frames: u64 = 2u64
     demo: bool = false
     demo_ag_3p: bool = false
+    demo_sharing: bool = false
+    demo_sharing_help: bool = false
     demo_usd: bool = false
     demo_pins: bool = false
     demo_live_pins: bool = false
@@ -37,12 +39,12 @@ priv struct CliOpts {
     view: CliView = .Dashboard
 }
 
-@derive(Copy)
 priv enum BgCmd {
     Refresh { manual: bool },
     PinUpdate,
     PinTimes(i64, i64),
     UpdateConfig(app.state.AppConfig),
+    UpdateSharing(store.work.Preferences),
     ResetCache,
 }
 
@@ -126,6 +128,13 @@ priv fn parse_cli_args() -> CliOpts needs { std.sys.Env } {
             i += 1u64
             continue
         }
+        if a == "--demo-sharing" || a == "--demo-sharing-help" {
+            opts.demo = true
+            opts.demo_sharing = true
+            opts.demo_sharing_help = a == "--demo-sharing-help"
+            i += 1u64
+            continue
+        }
         if a == "--demo-ag-3p" {
             opts.demo = true
             opts.demo_ag_3p = true
@@ -181,6 +190,7 @@ priv fn print_usage(version_only: bool) -> u8 needs { std.sys.Stdio } {
         text.push("  --view dashboard|settings|hud     Select the startup window\n")
         text.push("  --lang en|zh                      Choose the interface language\n")
         text.push("  --demo [--demo-pins|--demo-live-pins] [--demo-usd] [--demo-ag-3p]   Use sample data only\n")
+        text.push("  --demo-sharing | --demo-sharing-help   Preview the Work correction or its help dialog\n")
         text.push("  --headless-render FILE.png       Render a demo view with --width, --height, --frames\n")
         text.push("  --bench-scan DIRECTORY           Benchmark a Codex log directory without saving\n")
         text.push("  --local-codex                   Use only local Codex logs and ledger, without network polling\n")
@@ -193,7 +203,7 @@ priv fn print_usage(version_only: bool) -> u8 needs { std.sys.Stdio } {
     } catch { std.sys.IoError { .. } => 1u8 }
 }
 
-priv fn build_demo_state(opts: CliOpts, headless: bool) -> hemoquota.ui.UiState {
+priv fn build_demo_state(opts: CliOpts, headless: bool) -> hemoquota.ui.UiState needs { std.sys.Clock } {
     let snap = app.state.demo_snapshot(opts.lang)
     if opts.local_codex {
         snap.codex_source = .LocalLog
@@ -209,6 +219,7 @@ priv fn build_demo_state(opts: CliOpts, headless: bool) -> hemoquota.ui.UiState 
     let st = hemoquota.ui.UiState.from_snapshot(move snap, false)
     st.headless = headless
     st.info.local_codex = opts.local_codex
+    if !opts.local_codex { st.info.work = app.state.WorkView { owner: "demo01", verified: true } }
     st.usd = opts.demo_usd
     if opts.demo_pins {
         st.pin_action(.Start)
@@ -221,6 +232,24 @@ priv fn build_demo_state(opts: CliOpts, headless: bool) -> hemoquota.ui.UiState 
         .Hud => {
             st.hud_open = true
             st.headless_only_hud = headless
+        }
+    }
+    if opts.demo_sharing {
+        st.info.sharing.enabled = true
+        if opts.demo_sharing_help {
+            st.page = .Settings
+            st.sharing_help = true
+        } else if !opts.local_codex {
+            st.info.sharing.accounts = ["demo01"]
+            let cutoff = core.work.midnight(st.snap.now_ms)
+            let reset = st.snap.codex_7d.resets_at_ms
+            st.info.work.report = .Some(core.work.Report {
+                plan: st.snap.codex_plan_key.clone(), start_ms: reset - core.types.SEVEN_DAYS_MS,
+                through_ms: cutoff, end_ms: reset, used_bp: 3400.0, work_bp: 625.0,
+            })
+            st.info.work.times = app.service.work_times(cutoff - core.types.DAY_MS, cutoff, reset)
+            st.info.work.daily_bp = .Some(125.0)
+            st.info.work.applied = true
         }
     }
     st
@@ -240,7 +269,7 @@ priv fn on_scene_message(mut s: hemoquota.ui.UiState, move msg: hemoquota.ui.UiM
 }
 
 /// Both desktop hosts read --headless-render and save the offscreen surface on close.
-priv fn run_headless(opts: CliOpts) -> u8 needs { ui.WindowHost } {
+priv fn run_headless(opts: CliOpts) -> u8 needs { ui.WindowHost, std.sys.Clock } {
     let is_hud = opts.view is .Hud
     let w_pt: f32 = if is_hud {
         hemoquota.ui.HUD_WIDTH_PT
@@ -453,6 +482,7 @@ priv fn bg_worker_loop(
             .PinUpdate => false
             .Refresh { manual } => manual
             .UpdateConfig(cfg) => { svc.update_config(cfg); false }
+            .UpdateSharing(prefs) => { svc.update_sharing(prefs); false }
             .ResetCache => { svc.reset_cache(); true }
         }
         let snap = if local_pins { svc.refresh_local_pins(now_wall_ms()) }
@@ -498,7 +528,7 @@ priv fn track_scroll(mut r: ui.app.Runner<hemoquota.ui.WinId, hemoquota.ui.UiMsg
     }
 }
 
-priv fn run_live_demo(opts: CliOpts) -> u8 needs { ui.WindowHost, hemoquota.ffi.TraySys } {
+priv fn run_live_demo(opts: CliOpts) -> u8 needs { ui.WindowHost, hemoquota.ffi.TraySys, std.sys.Clock } {
     let st = build_demo_state(opts, false)
     update_tray_menu(st)
     let tray_ok = hemoquota.ffi.tray_init(tray_tooltip_for(st), 0u64)
@@ -556,6 +586,7 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
     let init_snap = boot_svc.cached_snapshot(now_wall_ms())
     init_snap.refreshing = true
     let st = hemoquota.ui.UiState.from_snapshot(move init_snap, false)
+    st.info.sharing = boot_svc.info.sharing.clone()
     st.info.local_codex = opts.local_codex
     let pin_path = std.path.join(store.config.app_data_dir(), "codex-pins.json")
     st.pins = store.pins.load(pin_path)
@@ -615,6 +646,9 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
                 st.config_dirty = false
                 let _ = cmd_tx.try_send(.UpdateConfig(st.snap.config))
             }
+            if st.sharing_dirty {
+                st.sharing_dirty = cmd_tx.try_send(.UpdateSharing(st.info.sharing.clone())) is .Err
+            }
             if st.reset_requested {
                 st.reset_requested = false
                 st.snap.refreshing = true
@@ -656,6 +690,8 @@ priv fn run_live_service(opts: CliOpts) -> u8 needs {
                     // A manual refresh, Clear or Pin end may have overtaken the scan.
                     if st.snap.refreshing || !st.pins.tracking() { continue }
                 }
+                // Do not restore a superseded preference or render an older shared fit.
+                if fresh.info.sharing != st.info.sharing { continue }
                 st.api = fresh.api
                 st.info = fresh.info
                 // A settings change may have been queued during an older poll.

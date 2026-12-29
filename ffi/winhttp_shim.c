@@ -193,12 +193,25 @@ int32_t hq_parse_loopback_proxy(
     return HQ_HTTP_OK;
 }
 
+// A launcher may configure a local HTTP CONNECT proxy only for its children.
+// Accept one explicit HTTP URL and pass only a validated loopback host:port to
+// WinHTTP. No credentials, alternate schemes, proxy lists or direct fallback.
+static int32_t resolve_process_loopback_proxy(char *out, size_t cap, size_t *len) {
+    char url[160];
+    DWORD n = GetEnvironmentVariableA("HTTPS_PROXY", url, (DWORD)sizeof(url));
+    if (n <= 7 || n >= sizeof(url) || !ascii_ieq(url, 7, "http://") ||
+        !validate_loopback_host_port(url, n, out, cap, len)) {
+        return HQ_HTTP_ERR_PROXY_REQUIRED;
+    }
+    return HQ_HTTP_OK;
+}
+
 static int32_t resolve_system_loopback_proxy(const wchar_t *wurl, char *out_utf8, size_t out_cap, size_t *out_len) {
     *out_len = 0;
     WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie;
     memset(&ie, 0, sizeof(ie));
     if (!WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
-        return HQ_HTTP_ERR_PROXY_REQUIRED;
+        return resolve_process_loopback_proxy(out_utf8, out_cap, out_len);
     }
 
     int32_t rc = HQ_HTTP_ERR_PROXY_REQUIRED;
@@ -258,6 +271,10 @@ static int32_t resolve_system_loopback_proxy(const wchar_t *wurl, char *out_utf8
         }
     }
 
+    // Leave explicit OS settings, including a non-loopback proxy, in control.
+    if (rc != HQ_HTTP_OK && !ie.lpszAutoConfigUrl && !ie.lpszProxy) {
+        rc = resolve_process_loopback_proxy(out_utf8, out_cap, out_len);
+    }
     if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
     if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
     if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);

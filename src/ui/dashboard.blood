@@ -216,7 +216,9 @@ priv fn draw_codex_single_hero_7d(s: UiState, mut v: ui.View<UiMsg>, pulse_on: b
                     v.text("v", rem_c_str, mono_lg_st)
                 }
                 v.row("r_used", ui.Box { align: .Center }) { mut v =>
-                    v.text("k", if history { t(lang, "已用 / 历史参考", "Used / History") } else { t(lang, "已用 / 估算满额", "Used / Est. full") }, quiet_st)
+                    v.text("k", if history { t(lang, "已用 / 历史参考", "Used / History") }
+                        else if s.info.sharing.enabled { t(lang, "本机已用 / 估算满额", "Local / Est. full") }
+                        else { t(lang, "已用 / 估算满额", "Used / Est. full") }, quiet_st)
                     v.space()
                     v.text("v", "$used_str / $full_c_str", mono_sm_st)
                 }
@@ -305,7 +307,9 @@ priv fn draw_codex_ring_card(
                 v.text("v", "${approx_mark}${rem_c_str}", mono_md_st)
             }
             v.row("c_used_row", ui.Box { align: .Center }) { mut v =>
-                v.text("k", if amounts.reference.is_some() { t(lang, "已用 / 历史", "Used / Hist") } else { t(lang, "已用 / 估算", "Used / Est.") }, quiet_st)
+                v.text("k", if amounts.reference.is_some() { t(lang, "已用 / 历史", "Used / Hist") }
+                    else if weekly && s.info.sharing.enabled { t(lang, "本机 / 估算", "Local / Est.") }
+                    else { t(lang, "已用 / 估算", "Used / Est.") }, quiet_st)
                 v.space()
                 v.text("v", "${codex_amount(amounts.used, s.usd)} / ${full_c_str}", mono_sm_st)
             }
@@ -384,6 +388,9 @@ priv fn draw_codex_hero(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
         }
 
         draw_pin_panel(s, mut v)
+        if s.info.sharing.allows(s.info.work.owner) && !s.info.local_codex {
+            draw_work_status(s, mut v)
+        }
 
         // Responsive 24h burn-rate curve strip
         v.col("pulse_strip", ui.Box { gap: 5.0, style: well_st }) { mut v =>
@@ -687,6 +694,7 @@ priv fn draw_account_learning_card(s: UiState, mut v: ui.View<UiMsg>, vw: f32) {
                         if show_full.is_none() { t(lang, "待校准", "Pending") }
                         else if f.segment_from > 0 { label_cycle_reason(lang, "分段估算") }
                         else if f.confirmed { t(lang, "区间校准", "Calibrated") }
+                        else if f.work_bp > 0.0 { t(lang, "Work 校正", "Work adj.") }
                         else { t(lang, "混用估算", "Shared est.") }
                     } else { t(lang, "● 进行中", "● Active") }
                     let st_col = if pt.is_active {
@@ -1268,13 +1276,22 @@ priv fn draw_footer(s: UiState, mut v: ui.View<UiMsg>) {
 
 /// Top-level draw entrypoint for the Main Dashboard window (handles both Dashboard and Settings pages).
 pub fn draw_dashboard_window(s: UiState, mut v: ui.View<UiMsg>) {
+    if s.sharing_help && s.page == .Settings {
+        v.stack("sharing_modal", ui.Box.fill()) { mut v =>
+            draw_page(s, mut v)
+            draw_sharing_help(s, mut v)
+        }
+    } else { draw_page(s, mut v) }
+}
+
+priv fn draw_page(s: UiState, mut v: ui.View<UiMsg>) {
     let vw = v.width()
     // AppKit draws the native window controls over a full-size content view.
     let root = style_root()
     if std.os.macos() && !s.headless { root.pad.top = 36.0 }
     let root_st = v.style(root)
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .Refresh)
-    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseSettings)
+    if !s.sharing_help { v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseSettings) }
 
     v.col("root", ui.Box { h: .Fill, gap: 7.0, style: root_st }) { mut v =>
         if s.scroll_until > 0 {
@@ -1285,7 +1302,7 @@ pub fn draw_dashboard_window(s: UiState, mut v: ui.View<UiMsg>) {
         draw_header(s, mut v)
         let lang = s.snap.config.lang
         let warning = v.style(ui.Style { font: font_caption(), color: .Some(c_warn()) })
-        if s.info.config_error || s.unit_error {
+        if s.info.config_error || s.info.sharing_error || s.unit_error {
             v.text("config_error", t(lang, "设置保存失败，本次更改仅在当前进程生效。", "Settings not saved. Changes apply to this session only."), warning)
         }
         if s.info.ledger_error {

@@ -1,0 +1,84 @@
+namespace hemoquota.net
+
+priv fn basis(row: std.json.Cursor, name: str) -> Option<f64> {
+    let .Some(n) = cur_opt_num(row, name) else { return .None }
+    if n >= 0.0 && n <= 10000.0 { .Some(n) } else { .None }
+}
+
+priv fn work_period(p: std.json.Cursor, cutoff: i64, now: i64, tolerance_ms: i64) -> Option<core.work.Report> fails { std.json.Bad } {
+    if p.opt_u64("window_minutes")? != .Some(10080) || p.opt_bool("accounting_complete")? != .Some(true) {
+        return .None
+    }
+    let plan = core.account_estimate.normalize_plan(p.opt_str("plan_type")? ?? "")
+    let start_ms = ingest.codex_scanner.parse_rfc3339_ms(p.opt_str("starts_at")? ?? "") ?? 0
+    let end_ms = ingest.codex_scanner.parse_rfc3339_ms(p.opt_str("ends_at")? ?? "") ?? 0
+    let through_ms = std.num.min<i64>(end_ms, cutoff)
+    let .Some(used_bp) = basis(p, "used_basis_points") else { return .None }
+    let groups = p.field("breakdowns")?
+    let seen: Set<str> = Set.new()
+    let total = 0.0
+    let work_bp = 0.0
+    let found = false
+    while groups.next_elem()? is .Some(group) {
+        if group.opt_str("dimension")? != .Some("surface") { continue }
+        if found { return .None }
+        found = true
+        let entries = group.field("rows")?
+        while entries.next_elem()? is .Some(row) {
+            let key = row.opt_str("key")? ?? ""
+            if key.is_empty() || seen.contains(key) { return .None }
+            let _ = seen.insert(key.clone())
+            let .Some(bp) = basis(row, "basis_points") else { return .None }
+            total += bp
+            if key == "work_web" || key == "work_desktop" || key == "work_mobile" { work_bp += bp }
+        }
+    }
+    // Rounding can shift the sum of the individual surfaces by a few basis points.
+    if !found || seen.is_empty() || total > used_bp + 2.0 || used_bp > total + 2.0 { return .None }
+    let r = core.work.Report { plan, start_ms, end_ms, through_ms, used_bp, work_bp, tolerance_ms }
+    if r.valid(now) { .Some(r) } else { .None }
+}
+
+/// data_as_of is the exclusive UTC cutoff. Do not round a partial day's
+/// cumulative usage back to midnight. A complete period can stand on its own
+/// even when coverage_complete is false for the entire query range.
+pub fn parse_work_history(text: str, owner: str, now: i64) -> Option<Vec<core.work.Report>> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    try {
+        if owner.is_empty() { return .None }
+        if root.opt_str("account_id")? is .Some(id) && ingest.codex_scanner.hash_creator_account(id) != owner {
+            return .None
+        }
+        let .Some(cutoff) = ingest.codex_scanner.parse_rfc3339_ms(root.opt_str("data_as_of")? ?? "") else { return .None }
+        if cutoff <= 0 || cutoff > now { return .None }
+        let tolerance_ms = std.num.min<u64>(60, root.opt_u64("boundary_tolerance_seconds")? ?? 0).to_i64() * 1000
+        let result: Vec<core.work.Report> = []
+        let periods = root.field("periods")?
+        while periods.next_elem()? is .Some(period) {
+            if work_period(period, cutoff, now, tolerance_ms)? is .Some(r) {
+                for other in result {
+                    if r.matches(other.plan, other.start_ms, other.end_ms) { return .None }
+                }
+                result.push(move r)
+            }
+        }
+        .Some(result)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn fetch_work_history(
+    creds: CodexCredentials, owner: str, mode: u32, now: i64,
+) -> (Option<Vec<core.work.Report>>, i64) needs { hemoquota.ffi.HttpClient } {
+    let .Some(id) = creds.account_id else { return (.None, 0) }
+    if !creds.custom_base_url_valid || owner.is_empty() || owner != ingest.codex_scanner.hash_creator_account(id) {
+        return (.None, 0)
+    }
+    let base = resolve_codex_usage_url(creds.base_url)
+    let .Some(response) = (try hemoquota.ffi.HttpClient.get("${base}/plan_limit_history?days=7",
+            format_codex_headers(creds.access_token, creds.account_id), mode,
+            hemoquota.ffi.HQ_HTTP_DEFAULT_TIMEOUT_MS, hemoquota.ffi.HQ_HTTP_DEFAULT_MAX_BYTES)).ok()
+        else { return (.None, 0) }
+    if response.status != 200 { return (.None, response.retry_after_sec.to_i64() * 1000) }
+    (parse_work_history(response.body, owner, now), 0)
+}

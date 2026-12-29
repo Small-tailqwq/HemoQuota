@@ -138,7 +138,10 @@ priv fn apply_shared_week(mut w: app.state.CodexWindowView, fit: core.cycles.Sha
     // After a change, pre-change C are already accounted for by the meter.
     // Subtracting them at the new rate can exhaust a still-open window.
     let limit = full * (101.0 - fit.pct) / 100.0
-    let opening = if fit.segment_from > 0 { limit } else { std.num.min<f64>(full - fit.at_credits, limit) }
+    // The gross meter already includes Work. Use its known debit as an
+    // independent upper bound, never as a second deduction from that meter.
+    let local_limit = full - fit.at_credits - full * fit.work_bp / 10000.0
+    let opening = if fit.segment_from > 0 { limit } else { std.num.min<f64>(local_limit, limit) }
     let left = opening - (w.used_c - fit.at_credits)
     let ceiling = full * (101.0 - w.used_pct) / 100.0
     w.est_full_c = .Some(if fit.segment_from > 0 { full } else { std.num.max<f64>(full, w.used_c) })

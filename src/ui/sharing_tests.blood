@@ -1,0 +1,47 @@
+namespace hemoquota.ui
+
+test "Sharing switches: help, account-specific consent, offline mode and re-enable" {
+    for lang in [app.state.Lang.Zh, app.state.Lang.En] {
+        let s = UiState.from_snapshot(app.state.demo_snapshot(lang), false)
+        s.snap.is_demo = false
+        s.page = .Settings
+        s.info.work.owner = "alice"
+        let w = ui.Scene.open<UiMsg>(512, 440.0, 680.0)
+        let sh = ui.FakeShell {}
+        let card = ui.key("root").child("body_scroll").child("settings_wrap").child("sharing")
+        let local = card.child("local").child("action")
+        let online = card.child("online").child("action")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        assert !s.info.sharing.enabled && w.rect_of(local).is_some() && w.rect_of(online).is_none()
+        w.input_with(mut s, .Activate { id: local }, draw_dashboard_window, on_scene)
+        assert s.sharing_help && s.sharing_dirty && s.info.sharing.enabled && !s.info.sharing.allows("alice")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        let dlg = ui.key("sharing_modal").child("help").child("center").child("middle").child("panel")
+        let .Some(rect) = w.rect_of(dlg) else { assert false; return }
+        assert rect.w > 380.0 && rect.h > 200.0 && rect.x >= 0.0 && rect.y >= 0.0 && rect.x + rect.w <= 440.0 && rect.y + rect.h <= 680.0
+        w.input_with(mut s, .Activate { id: dlg.child("footer").child("done") }, draw_dashboard_window, on_scene)
+        assert !s.sharing_help && s.page == .Settings
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        assert w.rect_of(online).is_some()
+        w.input_with(mut s, .Activate { id: card.child("header").child("help") }, draw_dashboard_window, on_scene)
+        assert s.sharing_help
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        w.input_with(mut s, .Key { key: .Escape }, draw_dashboard_window, on_scene)
+        assert !s.sharing_help && s.page == .Settings
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        w.input_with(mut s, .Activate { id: online }, draw_dashboard_window, on_scene)
+        assert s.info.sharing.allows("alice") && !s.info.sharing.allows("bob")
+        s.info.work.owner = "bob"
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        w.input_with(mut s, .Activate { id: online }, draw_dashboard_window, on_scene)
+        assert s.info.sharing.allows("bob") && s.info.sharing.allows("alice")
+        w.input_with(mut s, .Activate { id: local }, draw_dashboard_window, on_scene)
+        assert !s.info.sharing.enabled && s.info.sharing.accounts.is_empty()
+        s.info.local_codex = true
+        s.info.sharing.enabled = true
+        s.bump_rev()
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_dashboard_window)
+        assert w.rect_of(online).is_none() && w.rect_of(card.child("offline")).is_some()
+    }
+}

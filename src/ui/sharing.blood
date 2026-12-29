@@ -1,0 +1,156 @@
+namespace hemoquota.ui
+
+priv fn draw_sharing_settings(s: UiState, mut v: ui.View<UiMsg>) {
+    let lang = s.snap.config.lang
+    let note = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let w = s.info.work
+    v.col("sharing", ui.Box { gap: 5.0, style: v.style(style_card()) }) { mut v =>
+        v.row("header", ui.Box { align: .Center }) { mut v =>
+            v.text("title", t(lang, "Codex 共享周额度", "Codex weekly allowance"),
+                v.style(ui.Style { font: font_section(), color: .Some(c_text()) }))
+            v.space()
+            draw_choice_btn(mut v, "help", t(lang, "使用说明", "How it works"), false, .SharingHelp)
+        }
+        ui.kit.switch(mut v, "local", t(lang, "Chat / Work 混用估算", "Estimate mixed Chat / Work usage"),
+            s.info.sharing.enabled, .ToggleSharing, .Dark)
+        if s.info.sharing.enabled {
+            if s.info.local_codex {
+                v.text("offline", t(lang, "离线模式仅在本机估算，不请求 Work 历史。", "Offline mode uses local estimates only."), note)
+                return
+            }
+            v.rect("divider", ui.Box { h: .Fixed(1.0), style: v.style(style_divider()) })
+            let active = s.info.sharing.allows(w.owner)
+            ui.kit.switch(mut v, "online", t(lang, "次日在线校正 Work 用量", "Check Work usage the next day"),
+                active, .ToggleWorkCorrection, .Dark)
+            if w.owner.is_empty() {
+                v.text("login", t(lang, "请先登录 Codex 并刷新，校正按账号单独开启。", "Sign in to Codex and refresh to enable this per account."), note)
+            } else {
+                let tag = w.owner[0..std.num.min<u64>(6, w.owner.len())]
+                v.text("scope", t(lang, "仅账号 ${tag} · 按 UTC 日查询历史，报告可能延迟。",
+                    "Account ${tag} only · UTC days. Reports may be delayed."), note)
+                if active { draw_work_status(s, mut v) }
+            }
+        }
+    }
+}
+
+priv fn work_pct(value: f64) -> str {
+    if value > 0.0 && value < 0.5 { return "<0.01%" }
+    let bp = std.f64.round(value).to_u64()
+    let tail = bp % 100
+    let pad = if tail < 10 { "0" } else { "" }
+    "≈${bp / 100}.${pad}$tail%"
+}
+
+priv fn draw_work_status(s: UiState, mut v: ui.View<UiMsg>) {
+    let lang = s.snap.config.lang
+    let view = s.info.work
+    let note = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    let figure = v.style(ui.Style { font: font_mono_sm(), color: .Some(c_text()) })
+    v.col("work_status", ui.Box { gap: 4.0, style: v.style(style_sunken_well()) }) { mut v =>
+        if view.cache_error {
+            v.text("save", t(lang, "校正记录未能保存。", "Could not save Work history."), note)
+        }
+        if !view.verified {
+            v.text("auth", t(lang, "Work · 等待验证当前账号", "Work · Waiting for account verification"), note)
+            return
+        }
+        if view.failed {
+            v.text("failed", t(lang, "Work 历史请求失败，稍后自动重试。", "Work history unavailable. Will retry."), note)
+        }
+        let times = view.times
+        let zone = if times.local { t(lang, "本地时间", "Local time") } else { "UTC" }
+        let .Some(report) = view.report else {
+            if view.reset_unconfirmed {
+                v.text("mismatch", t(lang, "周重置时间未能核实，已保留原估算。", "Weekly reset unverified. Estimate unchanged."), note)
+            } else if !times.through.is_empty() {
+                v.text("waiting", t(lang, "报告截至 ${times.through}，尚未覆盖本期。",
+                    "Through ${times.through} · New cycle pending"), note)
+                v.text("reset", t(lang, "$zone · 周额度重置于 ${times.reset}", "$zone · Weekly reset ${times.reset}"), note)
+            } else if !view.failed {
+                v.text("wait", t(lang, "Work · 等待当前周期的完整报告", "Work · Waiting for a matching report"), note)
+            }
+            return
+        }
+        let range = "${times.start} – ${times.through}"
+        let label = if view.applied && !s.usd && !s.pins.week.started() {
+            t(lang, "Work 已校正", "Work adjusted")
+        } else { t(lang, "Work 历史", "Work history") }
+        v.row("cumulative", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            v.text("title", t(lang, "$label · 本周期累计", "$label · Cycle total"), note)
+            v.space()
+            v.text("total", work_pct(report.work_bp), figure)
+        }
+        if view.daily_bp is .Some(bp) {
+            v.row("daily", ui.Box { align: .Center }) { mut v =>
+                v.text("title", t(lang, "单日 · $range", "Day · $range"), note)
+                v.space()
+                v.text("value", work_pct(bp), figure)
+            }
+        } else {
+            v.text("period", t(lang, "累计区间 · $range", "Period · $range"), note)
+        }
+        v.text("reset", t(lang, "$zone · 周额度重置于 ${times.reset}", "$zone · Weekly reset ${times.reset}"), note)
+        if report.through_ms < core.work.midnight(s.snap.now_ms) {
+            v.text("late", t(lang, "最新报告尚未到齐，稍后自动重试。", "Latest report pending. Will retry."), note)
+        }
+    }
+}
+
+priv fn draw_sharing_help(s: UiState, mut v: ui.View<UiMsg>) {
+    let lang = s.snap.config.lang
+    let title = t(lang, "Chat / Work 混用估算", "Mixed Chat / Work usage")
+    let head = v.style(ui.Style { font: font_body(), color: .Some(c_text()) })
+    let body = v.style(ui.Style { font: font_caption(), color: .Some(c_quiet()) })
+    v.key(.Escape, ui.Mods {}, .CloseSharingHelp)
+    let scrim = v.style(ui.Style { bg: .Some(c_sunken().with_alpha(0.78)), blocks_input: true })
+    let panel = v.style(ui.Style { bg: .Some(c_overlay()), pad: ui.Insets.all(20.0), radius: 15.0,
+        border: .Some(c_hairline()), border_w: 1.0, blocks_input: true })
+    v.stack("help", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.CloseSharingHelp)
+        v.col("center", ui.Box.fill()) { mut v =>
+            v.space()
+            v.row("middle", ui.Box { h: .Hug }) { mut v =>
+                v.space()
+                v.col("panel", ui.Box { w: .Fixed(410.0), h: .Hug, gap: 15.0, style: panel }) { mut v =>
+                    v.describe_dialog()
+                    v.text("title", title, v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c_text()) }))
+                    draw_help_body(s, mut v, head, body)
+                }
+                v.space()
+            }
+            v.space()
+        }
+    }
+}
+
+priv fn draw_help_body(s: UiState, mut v: ui.View<UiMsg>, head: ui.StyleId, body: ui.StyleId) {
+    let lang = s.snap.config.lang
+    v.col("local", ui.Box { gap: 5.0 }) { mut v =>
+        v.text("heading", t(lang, "如何使用", "Getting started"), head)
+        v.text("first", t(lang, "照常使用 Codex 和 ChatGPT，刷新后看 7 天额度。", "Use Codex and ChatGPT, then refresh the 7-day view."), body)
+        v.text("privacy", t(lang, "本机只读会话时间和账号标记，不额外联网。", "Local estimates use timestamps and account tags offline."), body)
+        v.text("second", t(lang, "只用本机 Codex 时，可标记起点和终点来校准。", "For calibration, pin a period of local Codex use only."), body)
+    }
+    v.col("limits", ui.Box { gap: 5.0 }) { mut v =>
+        v.text("heading", t(lang, "哪些数字是估算", "What the estimate covers"), head)
+        v.text("first", t(lang, "已用 C 点只计本机 Codex。会话时间仅用于估算。", "Used credits cover local Codex. Times are only a clue."), body)
+        v.text("second", t(lang, "无法拆出 Chat 用量。多设备或同时使用可能低估满额。", "Chat has no separate total. Mixed use can lower estimates."), body)
+        v.text("third", t(lang, "样本不足时显示待校准，以服务端剩余百分比为准。", "If samples are sparse, use the remaining percentage."), body)
+    }
+    v.col("online", ui.Box { gap: 5.0 }) { mut v =>
+        v.text("heading", t(lang, "次日在线校正 · 默认关闭", "Next-day correction · Off by default"), head)
+        if s.info.local_codex {
+            v.text("mode", t(lang, "离线模式不联网。可在常规版中单独开启校正。", "Online checks are available in the standard app only."), body)
+        } else {
+            v.text("first", t(lang, "按账号开启，运行时查询前一个 UTC 日的 Work 报告。", "Enable per account to check the previous UTC day."), body)
+            v.text("second", t(lang, "按周重置时刻划分周期，跨重置日只显示本期累计。", "Daily totals never span a weekly reset."), body)
+            v.text("third", t(lang, "报告不全或周期不符时保留原估算，迟报会重试。", "Late or mismatched reports leave estimates in place."), body)
+        }
+    }
+    v.row("footer", ui.Box { align: .Center }) { mut v =>
+        v.space()
+        v.button_styled("done", t(lang, "知道了", "Got it"), v.style(style_primary_btn()), .CloseSharingHelp)
+    }
+}

@@ -242,6 +242,7 @@ def check_shared_week(binary, root, offline_build):
     if os.name == "nt":
         env.update(USERPROFILE=str(home), APPDATA=str(support), SYSTEMROOT=os.environ["SYSTEMROOT"])
     base = int(time.time()) - 600
+    write(support / "HemoQuota/codex-sharing.json", {"enabled": True, "accounts": []})
     session = codex / "sessions" / ("rollout-" + SESSION + ".jsonl")
     catalog = codex / "sqlite/codex.db"
     catalog.parent.mkdir(parents=True)

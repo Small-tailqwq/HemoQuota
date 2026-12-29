@@ -1,7 +1,7 @@
 namespace core.cycles
 
 priv fn capacity(samples: Vec<Sample>, confirmed: bool) -> Option<f64> {
-    let fit = SharedFit { full: .None, pct: 0.0, at_credits: 0.0, points: samples.len(), confirmed }
+    let fit = SharedFit { full: .None, pct: 0.0, at_credits: 0.0, points: samples.len().to_u32(), confirmed }
     fit_capacity(mut fit, samples.view_of())
     fit.full
 }
@@ -172,7 +172,7 @@ test "mixed weeks: a sustained slope change supersedes the earlier slope in eith
                     after: Reading { at: ticks + 100, pct: p, credits: local + 1.0 },
                 })
             }
-            let m = WeekMeasurements { local_only: true, ..WeekMeasurements {} }
+            let m = WeekMeasurements { local_only: true, estimate_background: true, ..WeekMeasurements {} }
             let .Some(fit) = fit_crossings(jumps.view_of(), 0, jumps[45].after, m, 0, 5000000) else {
                 assert false; return
             }

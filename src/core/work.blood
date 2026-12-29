@@ -1,0 +1,69 @@
+/// The usage service reports cumulative basis points, never per-turn charges.
+namespace core.work
+
+@derive(Eq, Show, Default, std.Json)
+pub struct Report {
+    pub plan: str = ""
+    pub start_ms: i64 = 0
+    pub end_ms: i64 = 0
+    pub through_ms: i64 = 0
+    pub used_bp: f64 = 0.0
+    pub work_bp: f64 = 0.0
+    pub tolerance_ms: i64 = 0
+}
+
+pub fn midnight(now: i64) -> i64 {
+    now - now % core.types.DAY_MS
+}
+
+pub fn Report.valid(r: Report, now: i64) -> bool {
+    !r.plan.is_empty() && r.start_ms > 0 && r.end_ms > r.start_ms &&
+        r.end_ms - r.start_ms <= core.types.SEVEN_DAYS_MS &&
+        r.through_ms > r.start_ms && r.through_ms <= r.end_ms &&
+        r.through_ms <= now && r.through_ms >= midnight(now) - 14 * core.types.DAY_MS &&
+        (r.through_ms == midnight(r.through_ms) || r.through_ms == r.end_ms) &&
+        r.tolerance_ms >= 0 && r.tolerance_ms <= 60_000 &&
+        r.used_bp <= 10_000.0 && r.work_bp >= 0.0 && r.work_bp <= r.used_bp
+}
+
+/// Cache revisions and day-to-day subtraction require identical server periods.
+pub fn Report.matches(r: Report, plan: str, start_ms: i64, end_ms: i64) -> bool {
+    r.plan == plan && r.start_ms == start_ms && r.end_ms == end_ms &&
+        r.through_ms > start_ms && r.through_ms <= end_ms
+}
+
+/// History carries fractional seconds, whereas meters use whole seconds.
+/// Only use the declared slack for identifying a period. The exclusive cutoff
+/// must still fit entirely inside the actual cycle, even after an early reset.
+pub fn Report.covers(r: Report, plan: str, start_ms: i64, end_ms: i64) -> bool {
+    if r.plan != plan || r.through_ms <= start_ms || r.through_ms > end_ms ||
+        r.through_ms > r.end_ms || r.through_ms <= r.start_ms ||
+        core.types.abs_diff_i64(r.start_ms, start_ms) > r.tolerance_ms { return false }
+    if core.types.abs_diff_i64(r.end_ms, end_ms) <= r.tolerance_ms { return true }
+    // An older snapshot may still name the original deadline. Do not extend
+    // its coverage beyond the newly observed reset.
+    end_ms < start_ms + core.types.SEVEN_DAYS_MS &&
+        r.end_ms - r.start_ms == core.types.SEVEN_DAYS_MS && r.through_ms < r.end_ms
+}
+
+pub fn Report.current(r: Report, plan: str, reset: i64, now: i64) -> bool {
+    reset > now && r.end_ms > now && r.valid(now) &&
+        r.covers(plan, reset - core.types.SEVEN_DAYS_MS, reset)
+}
+
+/// A daily delta needs both ends of exactly the same UTC day and cycle.
+/// A period total alone describes the week to date, never just yesterday.
+pub fn day_points(rows: [Report], r: Report) -> Option<f64> {
+    if midnight(r.through_ms) != r.through_ms || r.through_ms > r.end_ms { return .None }
+    let from = r.through_ms - core.types.DAY_MS
+    if from < r.start_ms { return .None }
+    if r.start_ms == from { return .Some(r.work_bp) }
+    for b in rows {
+        if b.through_ms == from && b.matches(r.plan, r.start_ms, r.end_ms) &&
+            b.work_bp <= r.work_bp && b.used_bp <= r.used_bp &&
+            r.work_bp - b.work_bp <= r.used_bp - b.used_bp {
+            return .Some(r.work_bp - b.work_bp)
+        }
+    }
+    .None
+}

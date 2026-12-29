@@ -1,0 +1,159 @@
+namespace app.service
+
+pub fn AppService.update_sharing(mut svc: AppService, p: store.work.Preferences) needs { std.sys.Fs } {
+    svc.info.sharing = if p.enabled { p.clone() } else { store.work.Preferences {} }
+    svc.info.sharing_error = !store.work.save_prefs(svc.ledger_path, svc.info.sharing)
+    if !svc.info.sharing.allows(svc.work.owner) {
+        svc.work = store.work.Account {}
+        svc.info.work = app.state.WorkView {}
+    }
+}
+
+/// Only an explicit weekly deadline can authorize a live Work correction.
+/// The ordinary meter may also show an inferred deadline for display.
+priv fn work_reset(usage: hemoquota.net.CodexUsagePayload, now: i64) -> i64 {
+    for w in usage.windows {
+        if w.duration_ms == core.types.SEVEN_DAYS_MS && !w.relative_reset && w.resets_at_ms is .Some(end) &&
+            end > now && end - core.types.SEVEN_DAYS_MS <= now { return end }
+    }
+    0
+}
+
+/// Query only after the ordinary meter has confirmed this login. An account
+/// switch clears the live projection even if the next network request fails.
+priv fn refresh_work(
+    mut svc: AppService, creds: Option<hemoquota.net.CodexCredentials>, owner: Option<str>,
+    mode: u32, now: i64,
+) needs { std.sys.Fs, hemoquota.ffi.HttpClient } {
+    let key = owner.clone() ?? ""
+    let old = std.mem.take(mut svc.info.work)
+    svc.info.work = app.state.WorkView { owner: key.clone() }
+    let previous = std.mem.take(mut svc.work)
+    if svc.info.local_codex || !svc.config.codex_enabled || key.is_empty() { return }
+    let .Some(login) = creds else { return }
+    let .Some(response) = svc.last_codex_res else { return }
+    let .Some(usage) = response.usage else { return }
+    if response.status != .Ok || usage.account_hash != key { return }
+    svc.info.work.verified = true
+    if !svc.info.sharing.allows(key) { return }
+    if old.owner == key {
+        svc.info.work.failed = old.failed
+        svc.info.work.cache_error = old.cache_error
+    }
+    if previous.owner == key && previous.next_ms > now && previous.next_ms <= now + core.types.DAY_MS {
+        svc.work = move previous
+        return
+    }
+    let cache = store.work.load_cache(svc.ledger_path)
+    let a = if previous.owner == key { move previous } else { cache.select(key, now) }
+    if now >= a.next_ms {
+        let (reports, retry) = hemoquota.net.fetch_work_history(login, key, mode, now)
+        let today = core.work.midnight(now)
+        svc.info.work.failed = reports.is_none()
+        let reset = work_reset(usage, now)
+        let up_to_date = false
+        if reports is .Some(rows) {
+            a.merge(rows.view_of(), now)
+            let plan = core.account_estimate.normalize_plan(usage.plan)
+            for row in rows {
+                if row.through_ms == today && row.current(plan, reset, now) {
+                    up_to_date = true
+                    break
+                }
+            }
+        }
+        // The daily job often runs late. A stale response is not a successful
+        // correction. Persist the retry time so a restart won't hammer the API.
+        a.next_ms = if up_to_date { std.num.min<i64>(today + core.types.DAY_MS, reset) }
+            else { now + std.num.clamp<i64>(retry, 3 * 3_600_000, core.types.DAY_MS) }
+        cache.put(a)
+        svc.info.work.cache_error = !store.work.save_cache(svc.ledger_path, cache)
+    }
+    svc.work = move a
+}
+
+/// Convert each instant separately. Reusing the current zone offset changes
+/// a period that spans a DST transition. Fall back to UTC for the entire row.
+pub fn work_times(start: i64, through: i64, reset: i64) -> app.state.WorkTimes needs { std.sys.Clock } {
+    if start <= 0 || start >= through || through > reset || reset > 9_223_372_036_854 {
+        return app.state.WorkTimes {}
+    }
+    let a = std.time.Timestamp { ns: start * 1_000_000 }
+    let b = std.time.Timestamp { ns: through * 1_000_000 }
+    let c = std.time.Timestamp { ns: reset * 1_000_000 }
+    let (first, cutoff, last, local) = try {
+        (std.time.local(a)?, std.time.local(b)?, std.time.local(c)?, true)
+    } catch {
+        std.sys.IoError { .. } => (std.time.utc(a), std.time.utc(b), std.time.utc(c), false)
+    }
+    app.state.WorkTimes {
+        local,
+        start: std.time.format_civil(first, if first.time.second == 0 { "%m/%d %H:%M" } else { "%m/%d %T" }),
+        through: std.time.format_civil(cutoff, "%m/%d %H:%M"),
+        reset: std.time.format_civil(last, "%m/%d %H:%M:%S"),
+    }
+}
+
+/// Closed reports can only price their own historical window. The currently
+/// displayed week needs agreement between the API, the logs and the report.
+priv fn select_work_report(
+    mut svc: AppService, display: Option<str>, plan: str, reset: i64, now: i64,
+) -> Vec<core.work.Report> needs { std.sys.Clock } {
+    svc.info.work.report = .None
+    svc.info.work.applied = false
+    svc.info.work.daily_bp = .None
+    svc.info.work.times = app.state.WorkTimes {}
+    svc.info.work.reset_unconfirmed = false
+    if svc.info.local_codex || !svc.info.sharing.allows(svc.work.owner) ||
+        !svc.info.work.verified || svc.info.work.owner != svc.work.owner ||
+        display != .Some(svc.work.owner.clone()) {
+        svc.work = store.work.Account {}
+        return []
+    }
+    let key = core.account_estimate.normalize_plan(plan)
+    let api_reset = if svc.last_codex_res is .Some(res) && res.status == .Ok && res.usage is .Some(usage) &&
+        usage.account_hash == svc.work.owner && !key.is_empty() &&
+        core.account_estimate.normalize_plan(usage.plan) == key { work_reset(usage, now) } else { 0i64 }
+    let live = reset > now && api_reset > now
+    let eligible: Vec<core.work.Report> = []
+    let mismatch = !live
+    let start = if reset > now { reset - core.types.SEVEN_DAYS_MS } else { now }
+    let last_cutoff = 0i64
+    let last_start = 0i64
+    for r in svc.work.rows {
+        if !r.valid(now) { continue }
+        // Use the coverage cutoff, not a scheduled end that may have been
+        // superseded after the service last published its snapshot.
+        if r.through_ms <= start {
+            if live && r.plan == key && r.through_ms <= api_reset - core.types.SEVEN_DAYS_MS &&
+                r.through_ms > last_cutoff {
+                last_start = r.start_ms
+                last_cutoff = r.through_ms
+            }
+            eligible.push(r.clone())
+            continue
+        }
+        if !live || !r.current(key, reset, now) || !r.current(key, api_reset, now) ||
+            core.types.abs_diff_i64(api_reset, reset) > r.tolerance_ms {
+            if r.plan == key { mismatch = true }
+            continue
+        }
+        if svc.info.work.report is .Some(previous) && previous.through_ms >= r.through_ms { continue }
+        svc.info.work.report = .Some(r.clone())
+    }
+    if svc.info.work.report is .Some(r) {
+        let from_day = r.through_ms - core.types.DAY_MS
+        if from_day >= start && from_day >= api_reset - core.types.SEVEN_DAYS_MS {
+            svc.info.work.daily_bp = core.work.day_points(svc.work.rows.view_of(), r)
+        }
+        let from = if svc.info.work.daily_bp.is_some() { from_day } else { std.num.max<i64>(start, r.start_ms) }
+        svc.info.work.times = work_times(from, r.through_ms, reset)
+        eligible.push(r.clone())
+    } else {
+        svc.info.work.reset_unconfirmed = mismatch
+        if !mismatch && last_cutoff > 0 {
+            svc.info.work.times = work_times(last_start, last_cutoff, reset)
+        }
+    }
+    eligible
+}

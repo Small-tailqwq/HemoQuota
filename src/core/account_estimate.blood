@@ -238,6 +238,8 @@ pub fn estimate_plan(
             "消耗不足"
         } else if credits_full.is_none() {
             "不可外推"
+        } else if !active && shared is .Some(fit) && !fit.confirmed && !fit.whole_work_period {
+            "混用估算"
         } else if active {
             "进行中"
         } else {
@@ -357,7 +359,13 @@ pub struct AccountPlanSummary {
     pub estimate: PlanEstimate
 }
 
-/// Exact port of `groupAccounts` in `src/main/providers/codex/accountEstimates.ts`.
+@derive(Copy)
+pub struct ReplayOptions {
+    pub local_only: bool
+    pub sharing: bool
+}
+
+/// Group local histories first. Online reports belong only to the verified current account.
 pub fn group_accounts(
     histories: [core.cycles.CodexHistory],
     active_account: Option<str>,
@@ -366,7 +374,8 @@ pub fn group_accounts(
     sky_by_account: Map<str, Vec<core.types.TimeInterval>>,
     chat_activity: [core.cycles.ChatActivity],
     confirmed: [core.types.TimeInterval],
-    local_only: bool,
+    options: ReplayOptions,
+    work_reports: [core.work.Report],
 ) -> Vec<AccountPlanSummary> {
     let grouped_keys: Vec<str> = []
     let grouped_lists: Vec<Vec<u64>> = []
@@ -403,9 +412,17 @@ pub fn group_accounts(
             .None => false,
         }
         let acct_reset: Option<i64> = if is_current { active_reset } else { .None }
-        let measurements = core.cycles.WeekMeasurements { local_only, ..core.cycles.WeekMeasurements {} }
+        let measurements = core.cycles.WeekMeasurements {
+            local_only: options.local_only, estimate_background: options.local_only && options.sharing,
+            ..core.cycles.WeekMeasurements {}
+        }
+        if options.sharing && !options.local_only && is_current && !acct_key.is_empty() {
+            for r in work_reports {
+                if r.valid(now_ms) { measurements.reports.push(r.clone()) }
+            }
+        }
         for row in chat_activity {
-            if row.owner != acct_key { continue }
+            if !options.sharing || row.owner != acct_key { continue }
             measurements.chats.push(core.types.TimeInterval { start_ms: row.created, end_ms: row.updated })
         }
         for iv in confirmed {

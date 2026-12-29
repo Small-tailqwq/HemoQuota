@@ -25,6 +25,7 @@ pub struct CodexQuotaWindow {
     pub duration_ms: i64
     pub used_pct: f64
     pub resets_at_ms: Option<i64>
+    pub relative_reset: bool = false
 }
 
 @derive(Eq)
@@ -36,6 +37,7 @@ pub struct CodexCreditsBalance {
 
 @derive(Eq)
 pub struct CodexUsagePayload {
+    pub account_hash: str = ""
     pub windows: Vec<CodexQuotaWindow>
     pub plan: str
     pub credits: Option<CodexCreditsBalance>
@@ -136,18 +138,20 @@ priv fn parse_codex_window(c: std.json.Cursor, now_ms: i64) -> Option<CodexQuota
         return .None
     }
 
+    let relative_reset = false
     let resets_at_ms: Option<i64> = if cur_opt_num(c, "reset_at") is .Some(r) {
         .Some(if r > 10_000_000_000.0 { r.to_i64() } else { (r * 1000.0).to_i64() })
     } else if cur_opt_num(c, "resets_at") is .Some(r) {
         .Some(if r > 10_000_000_000.0 { r.to_i64() } else { (r * 1000.0).to_i64() })
     } else if cur_opt_num(c, "reset_after_seconds") is .Some(sec) {
+        relative_reset = true
         let delta = if sec < 0.0 { 0i64 } else { (sec * 1000.0).to_i64() }
         .Some(now_ms + delta)
     } else {
         .None
     }
 
-    .Some(CodexQuotaWindow { duration_ms, used_pct, resets_at_ms })
+    .Some(CodexQuotaWindow { duration_ms, used_pct, resets_at_ms, relative_reset })
 }
 
 priv fn parse_credits_balance(c: std.json.Cursor) -> Option<CodexCreditsBalance> {
@@ -232,7 +236,8 @@ pub fn parse_codex_usage_json(body: str, now_ms: i64) -> Option<CodexUsagePayloa
         if (has_primary || has_secondary) && windows.is_empty() {
             return .None
         }
-        .Some(CodexUsagePayload { windows, plan, credits })
+        let identity = source.opt_str("account_id")? ?? (root.opt_str("account_id")? ?? "")
+        .Some(CodexUsagePayload { windows, plan, credits, account_hash: ingest.codex_scanner.hash_creator_account(identity) })
     } catch {
         std.json.Bad { .. } => .None
     }

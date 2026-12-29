@@ -15,14 +15,18 @@ pub struct SharedFit {
     pub median_c: Option<f64> = .None
     pub pct: f64
     pub at_credits: f64
-    pub points: u64
+    pub work_bp: f64 = 0.0
+    pub points: u32
     pub confirmed: bool
+    pub whole_work_period: bool = false
     /// First observed crossing of the new segment, zero for a single slope.
-    pub segment_from: u32 = 0
+    pub segment_from: u16 = 0
 }
 
 pub struct WeekMeasurements {
     pub local_only: bool = false
+    pub estimate_background: bool = false
+    pub reports: Vec<core.work.Report> = []
     pub chats: Vec<core.types.TimeInterval> = []
     pub confirmed: Vec<core.types.TimeInterval> = []
     pub foreign_usage: Vec<i64> = []
@@ -330,7 +334,7 @@ priv fn fit_capacity(mut result: SharedFit, samples: [Sample]) {
         return
     }
     result.full = .Some(100.0 * after.point)
-    result.segment_from = samples[split].pct.to_u64().to_u32()
+    result.segment_from = samples[split].pct.to_u64().to_u16()
 }
 
 /// A diagnostic candidate only. Never assume that most intervals are clean.
@@ -355,7 +359,7 @@ priv fn crossing_median(crossings: [Crossing]) -> Option<f64> {
 priv fn fit_crossings(
     crossings: [Crossing], first: i64, latest: Reading, measurements: WeekMeasurements, start_ms: i64, end_ms: i64,
 ) -> Option<SharedFit> {
-    let automatic = measurements.local_only
+    let automatic = measurements.estimate_background
     let spans: Vec<core.types.TimeInterval> = []
     for iv in measurements.chats {
         if (iv.start_ms >= start_ms && iv.start_ms <= latest.at) ||
@@ -366,7 +370,7 @@ priv fn fit_crossings(
     }
     if !automatic && measurements.confirmed.is_empty() { return .None }
     let result = SharedFit {
-        full: .None, points: crossings.len, confirmed: false, pct: latest.pct, at_credits: latest.credits,
+        full: .None, points: crossings.len.to_u32(), confirmed: false, pct: latest.pct, at_credits: latest.credits,
         median_c: crossing_median(crossings),
     }
     // Overlapping threads should not count the same elapsed time twice.
@@ -420,7 +424,7 @@ priv fn fit_crossings(
         if !overlaps && (interval.start_ms < start_ms || interval.end_ms > end_ms) { continue }
         if !result.confirmed || chosen.len() > result.points {
             result.confirmed = true
-            result.points = chosen.len()
+            result.points = chosen.len().to_u32()
             fit_capacity(mut result, chosen.view_of())
             if !whole && result.segment_from == 0 { result.segment_from = cutoff }
         }
@@ -484,5 +488,48 @@ priv fn shared_fit(
     let .Some(fit) = fit_crossings(crossings.view_of(), levels[0].at, latest, measurements, start_ms, end_ms) else { return .None }
     // Earlier points can have cost more than the current rate per point.
     if fit.segment_from == 0 && fit.full is .Some(full) && full < latest.credits { fit.full = .None }
+    .Some(fit)
+}
+
+/// Use the priced local prefix and the matching service prefix exactly once.
+/// The live balance still uses the gross meter, including Work. Never add a
+/// server debit to the statistical estimate of that same background usage.
+priv fn work_calibration(
+    base: Option<SharedFit>, reports: [core.work.Report], plan: str, start_ms: i64, end_ms: i64,
+    usage: [BucketRef], histories: [CodexHistory], business: bool, gross: f64,
+) -> Option<SharedFit> {
+    if base is .Some(f) && (f.confirmed || f.segment_from > 0) { return base }
+    let latest: Option<core.work.Report> = .None
+    for r in reports {
+        if !r.covers(plan, start_ms, end_ms) { continue }
+        if latest is .Some(prev) && prev.through_ms >= r.through_ms { continue }
+        latest = .Some(r.clone())
+    }
+    let .Some(r) = latest else { return base }
+    // Late meters, exhausted windows, and incomplete prefixes cannot establish a price.
+    if r.work_bp == 0.0 || r.used_bp < r.work_bp + 500.0 || r.used_bp >= 10000.0 ||
+        r.used_bp > gross * 100.0 + 100.0 { return base }
+    let prefix = 0.0
+    let total = 0.0
+    for pos in usage {
+        // Do not silently price requests on opposite sides of the two clocks.
+        if (pos.timestamp_ms < start_ms) != (pos.timestamp_ms < r.start_ms) { return base }
+        if pos.timestamp_ms < start_ms || pos.timestamp_ms >= end_ms { continue }
+        let b = histories[pos.history].usage[pos.bucket]
+        let .Some(price) = core.credits.model_credits(core.types.CycleModel {
+            model: b.model.clone(), speed: b.speed, business, input: b.input, cached: b.cached,
+            output: b.output, ..core.types.CycleModel {}
+        }) else { return base }
+        total += price.used
+        if pos.timestamp_ms < r.through_ms { prefix += price.used }
+    }
+    let full = prefix * 10000.0 / (r.used_bp - r.work_bp)
+    if !std.f64.is_finite(full) || prefix <= 0.0 || full < total { return base }
+    let fit = base ?? SharedFit {
+        full: .None, confirmed: false, pct: gross, at_credits: total, points: 0,
+    }
+    fit.full = .Some(full)
+    fit.work_bp = r.work_bp
+    fit.whole_work_period = r.through_ms == end_ms && r.through_ms == r.end_ms
     .Some(fit)
 }

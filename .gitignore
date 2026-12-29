@@ -10,4 +10,6 @@ target/
 config.json
 ledger.bin
 codex-week.json
+codex-sharing.json
+codex-work.json
 .credentials.json

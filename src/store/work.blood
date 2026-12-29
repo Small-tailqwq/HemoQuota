@@ -1,0 +1,115 @@
+/// Sharing choices are separate from the packed startup snapshot. Consent
+/// survives an index reset, but usage and retry times do not.
+namespace store.work
+
+@derive(Eq, Show, Default, std.Json)
+pub struct Preferences {
+    pub enabled: bool = false
+    pub accounts: Vec<str> = []
+}
+
+pub fn Preferences.allows(p: Preferences, owner: str) -> bool {
+    p.enabled && !owner.is_empty() && p.accounts.contains(owner)
+}
+
+pub fn Preferences.toggle(mut p: Preferences, owner: str) {
+    if !p.enabled || owner.is_empty() { return }
+    if !p.accounts.contains(owner) { p.accounts.push(owner.clone()); return }
+    let keep: Vec<str> = []
+    for a in p.accounts {
+        if a != owner { keep.push(a.clone()) }
+    }
+    p.accounts = move keep
+}
+
+@derive(Default, std.Json)
+pub struct Account {
+    pub owner: str = ""
+    pub next_ms: i64 = 0
+    pub rows: Vec<core.work.Report> = []
+}
+
+@derive(Default, std.Json)
+pub struct Cache {
+    pub accounts: Vec<Account> = []
+}
+
+priv fn path(ledger: str, name: str) -> str {
+    std.path.join(std.path.parent(ledger) ?? "", name)
+}
+
+priv fn read(file: str) -> str needs { std.sys.Fs } {
+    let .Some(stat) = (try std.sys.Fs.stat(file)).ok() else { return "" }
+    if stat.len > 131_072 { return "" }
+    std.sys.Fs.read_text(file) ?? ""
+}
+
+priv fn save(file: str, data: str) -> bool needs { std.sys.Fs } {
+    if data.len() > 131_072 { return false }
+    try {
+        if (try std.path.parent(file)).ok() is .Some(dir) && !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(data).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn load_prefs(ledger: str) -> Preferences needs { std.sys.Fs } {
+    let data = read(path(ledger, "codex-sharing.json"))
+    let p = std.json.decode<Preferences>(data) ?? Preferences {}
+    if p.enabled { p } else { Preferences {} }
+}
+
+pub fn save_prefs(ledger: str, p: Preferences) -> bool needs { std.sys.Fs } {
+    save(path(ledger, "codex-sharing.json"), std.json.encode<Preferences>(p))
+}
+
+pub fn clear(ledger: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove(path(ledger, "codex-work.json"))).ok()
+}
+
+pub fn load_cache(ledger: str) -> Cache needs { std.sys.Fs } {
+    std.json.decode<Cache>(read(path(ledger, "codex-work.json"))) ?? Cache {}
+}
+
+pub fn save_cache(ledger: str, c: Cache) -> bool needs { std.sys.Fs } {
+    save(path(ledger, "codex-work.json"), std.json.encode<Cache>(c))
+}
+
+pub fn Cache.select(c: Cache, owner: str, now: i64) -> Account {
+    let current = Account { owner: owner.clone() }
+    if owner.is_empty() { return current }
+    for a in c.accounts {
+        if a.owner != owner { continue }
+        if a.next_ms <= now + core.types.DAY_MS { current.next_ms = a.next_ms }
+        for r in a.rows {
+            if r.valid(now) { current.rows.push(r.clone()) }
+        }
+        break
+    }
+    current
+}
+
+/// Replace same-day revisions instead of accumulating debits on every refresh.
+pub fn Account.merge(mut a: Account, reports: [core.work.Report], now: i64) {
+    let kept: Vec<core.work.Report> = []
+    for prev in a.rows {
+        let replaced = for r in reports {
+            if r.valid(now) && r.through_ms == prev.through_ms &&
+                r.matches(prev.plan, prev.start_ms, prev.end_ms) { break true }
+        } else { false }
+        if !replaced && prev.valid(now) { kept.push(prev.clone()) }
+    }
+    for r in reports {
+        if r.valid(now) { kept.push(r.clone()) }
+    }
+    a.rows = move kept
+}
+
+pub fn Cache.put(mut c: Cache, a: Account) {
+    let next: Vec<Account> = [a.clone()]
+    for prev in c.accounts {
+        if next.len() >= 16 { break }
+        if prev.owner != a.owner { next.push(prev.clone()) }
+    }
+    c.accounts = move next
+}
